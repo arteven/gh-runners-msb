@@ -100,3 +100,23 @@ func userCache(t *testing.T) string {
 	}
 	return d
 }
+
+func TestImageConfig(t *testing.T) {
+	tests := []struct {
+		name, flag  string
+		wantImage   string
+		wantRefresh bool
+	}{
+		{"no flag refreshes the default", "", spec.DefaultImage, true},
+		{"given image is used as given", "x/y:z", "x/y:z", false},
+		{"the default ref passed by hand is never refreshed", spec.DefaultImage, spec.DefaultImage, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			image, refresh := imageConfig(tt.flag)
+			if image != tt.wantImage || refresh != tt.wantRefresh {
+				t.Errorf("imageConfig(%q) = (%q, %v), want (%q, %v)", tt.flag, image, refresh, tt.wantImage, tt.wantRefresh)
+			}
+		})
+	}
+}

@@ -170,7 +170,11 @@ func TestOneSlotFullLifecycle(t *testing.T) {
 		done <- pool.Run(ctx, pool.Config{
 			LogDir: logRoot,
 			Slots:  1, Label: "msb-docker", Repo: "o/r", Identity: id, Image: testImage,
-			GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
+			// A localhost/ ref cannot be pulled, so the always create fails and the
+			// Pool must warn and fall back to the cached image: that warning proves
+			// the Self-test used `always`.
+			RefreshImage: true,
+			GitHub:       gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
 			RetryDelay: time.Second, StateDir: t.TempDir(),
 		})
 	}()
@@ -187,6 +191,9 @@ func TestOneSlotFullLifecycle(t *testing.T) {
 	reg1 := gh.Registrations()[0]
 	// The Self-test ran first, unregistered, and passed: Docker works, GitHub is
 	// reachable and the metadata endpoint is blocked, so the policy is enforced.
+	if e := errOut.String(); !strings.Contains(e, "could not refresh "+testImage) {
+		t.Errorf("stderr lacks the refresh warning:\n%s", e)
+	}
 	if o := out.String(); !strings.Contains(o, "self-test passed") ||
 		strings.Index(o, "self-test passed") > strings.Index(o, "Maintaining") {
 		t.Errorf("console lacks self-test passed before the banner:\n%s", o)
@@ -556,4 +563,40 @@ func (s *syncBuf) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+// An uncached image that cannot be pulled is a startup error, with nothing left
+// behind. The localhost/ ref cannot be pulled (nothing listens on localhost:443),
+// which stands in for "no network".
+func TestRefreshWithoutCachedImageFailsStartup(t *testing.T) {
+	const absent = "localhost/gh-runners-msb-test:absent"
+	sandboxes, backend := localSandboxes(t)
+	if err := microsandbox.Image.Remove(context.Background(), absent, true); err != nil && !microsandbox.IsKind(err, microsandbox.ErrImageNotFound) {
+		t.Fatal(err)
+	}
+	gh := &githubtest.Fake{}
+	id := identity.NewPool("integration-install", "github.com/o/absent", "msb-docker")
+
+	var out, errOut syncBuf
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	err := pool.Run(ctx, pool.Config{
+		LogDir: filepath.Join(t.TempDir(), "logs"), StateDir: t.TempDir(),
+		Slots: 1, Label: "msb-docker", Repo: "o/absent", Identity: id, Image: absent, RefreshImage: true,
+		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
+		RetryDelay: time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not in the local image cache") {
+		t.Fatalf("Run = %v, want a 'not in the local image cache' error", err)
+	}
+	if strings.Contains(out.String(), "Maintaining") {
+		t.Errorf("banner printed despite the failed startup:\n%s", out.String())
+	}
+	page, err := sandboxes.List(context.Background(), microsandbox.WithListLabels(map[string]string{identity.LabelKey: id.ID}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Sandboxes) != 0 {
+		t.Errorf("%d sandboxes left behind", len(page.Sandboxes))
+	}
 }

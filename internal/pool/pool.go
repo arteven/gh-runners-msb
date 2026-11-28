@@ -31,7 +31,12 @@ type Config struct {
 	Identity identity.Pool
 	Sizes    spec.Sizes
 	Image    string
-	GitHub   github.Port
+	// RefreshImage makes the Self-test pull Image with `always`, so a Pool start
+	// picks up a re-published tag. Runners always use `if-missing`: they run on
+	// whatever the Self-test just pulled. Empty Image means the default image
+	// with RefreshImage on; a given Image is used as given.
+	RefreshImage bool
+	GitHub       github.Port
 	// Backend is the resolved msb Backend, shown in the banner. Sandboxes must
 	// already be a context pinned to it.
 	Backend msbprofile.Backend
@@ -79,6 +84,7 @@ func Run(parent context.Context, cfg Config) error {
 	}
 	if cfg.Image == "" {
 		cfg.Image = spec.DefaultImage
+		cfg.RefreshImage = true
 	}
 	if cfg.Sizes == (spec.Sizes{}) {
 		cfg.Sizes = spec.Defaults
@@ -121,7 +127,7 @@ func Run(parent context.Context, cfg Config) error {
 	// Prove a Runner can start before filling any Slot. A Ctrl-C during it is a
 	// clean stop, with no banner.
 	if ctx.Err() == nil {
-		if err := p.selfTest(ctx); err != nil {
+		if err := p.startSelfTest(ctx); err != nil {
 			return err
 		}
 		if ctx.Err() != nil {
@@ -343,6 +349,59 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 	return nil
 }
 
+// createError marks a Self-test failure in Create itself (for example a failed
+// image pull), as opposed to a sandbox that started and then failed its checks.
+type createError struct{ err error }
+
+func (e *createError) Error() string { return e.err.Error() }
+func (e *createError) Unwrap() error { return e.err }
+
+// imageCached reports whether image is in the local msb image cache. Any error
+// counts as "not cached", so a surprise can only make startup stricter.
+//
+// Image.Get is a package-level SDK call with no context parameter to pin, so it
+// resolves against msb's ambient local context (the default msb home), the same
+// one the pinned LocalContext uses. That bends the "no package-level SDK calls"
+// rule in pinBackend, which is acceptable here: it runs once, only for the local
+// Backend, and a wrong answer only changes how a refresh failure is reported.
+func imageCached(ctx context.Context, image string) bool {
+	_, err := microsandbox.Image.Get(ctx, image)
+	return err == nil
+}
+
+// startSelfTest runs the Self-test, refreshing the image first when asked.
+//
+// With RefreshImage the Self-test's create uses pull policy `always`. If that
+// create fails on the local Backend, the cache decides: a cached image gets a
+// warning and one more Self-test with `if-missing`; an uncached one is a startup
+// error. A create that succeeded but whose guest script failed is not retried:
+// the image is broken, not stale. On a remote Backend the pull is server-side,
+// so a failed pull is just a failed Self-test.
+func (p *runner) startSelfTest(ctx context.Context) error {
+	if !p.cfg.RefreshImage {
+		return p.selfTest(ctx, p.spec)
+	}
+	local := p.cfg.Backend.Kind == msbprofile.Local
+	cached := local && imageCached(ctx, p.cfg.Image) // before the always create
+	st := p.spec
+	st.PullPolicy = microsandbox.PullPolicyAlways
+	err := p.selfTest(ctx, st)
+	// The create runs under WithoutCancel, so a Ctrl-C during a slow pull only
+	// shows up here. It is a clean stop: no not-cached error, no second Self-test.
+	if err != nil && ctx.Err() != nil {
+		return nil
+	}
+	var ce *createError
+	if err == nil || !local || !errors.As(err, &ce) {
+		return err
+	}
+	if !cached {
+		return fmt.Errorf("cannot pull Runner image %s and it is not in the local image cache: %w", p.cfg.Image, ce.err)
+	}
+	p.con.warn("pool", "could not refresh %s: %v; using the cached image", p.cfg.Image, ce.err)
+	return p.selfTest(ctx, p.spec)
+}
+
 // withReason appends the Backend's stop reason to err; one line per failed
 // Runner is what the Slot logs.
 func withReason(err error, reason string) error {
@@ -353,9 +412,9 @@ func withReason(err error, reason string) error {
 }
 
 // selfTest runs the Self-test in one unregistered sandbox built exactly like a
-// Runner (same image, sizes and network policy). It returns nil when ctx ended
-// first (Ctrl-C), and otherwise an error unless every check passed.
-func (p *runner) selfTest(ctx context.Context) error {
+// Runner (same image, sizes and network policy) from s. It returns nil when ctx
+// ended first (Ctrl-C), and otherwise an error unless every check passed.
+func (p *runner) selfTest(ctx context.Context, s spec.Spec) error {
 	const who = "pool"
 	// Slots count from 1, so slot 0 is never a Runner. The name carries the Pool
 	// prefix, so startup Cleanup removes it if the Pool crashed mid-Self-test.
@@ -366,17 +425,17 @@ func (p *runner) selfTest(ctx context.Context) error {
 	}
 	defer rd.Close()
 	l := &runnerLog{con: p.con, who: who, host: rd.Host}
-	l.info("self-test: starting")
+	l.info("self-test: starting (image %s, pull policy %s)", s.Image, s.PullPolicy)
 
 	// Never cancel a create: superradcompany/microsandbox#1687.
-	sb, err := p.cfg.Sandboxes.Create(context.WithoutCancel(ctx), name, p.spec.Options()...)
+	sb, err := p.cfg.Sandboxes.Create(context.WithoutCancel(ctx), name, s.Options()...)
 	if err != nil {
 		if microsandbox.IsKind(err, microsandbox.ErrRuntimeNotInstalled) {
 			return fmt.Errorf("msb is not installed; install it with: %s", MsbInstallCmd)
 		}
 		err = fmt.Errorf("self-test failed: create %s (logs: %s): %w", name, rd.Dir, err)
 		l.warnFileOnly("%v", err)
-		return err
+		return &createError{err}
 	}
 	// Copy out before destroy: on a failure dockerd.log is the evidence.
 	defer func() {
