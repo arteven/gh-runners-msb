@@ -15,6 +15,7 @@ import (
 	"github.com/arteven/gh-runners-msb/internal/guest"
 	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/arteven/gh-runners-msb/internal/msbprofile"
+	"github.com/arteven/gh-runners-msb/internal/runlog"
 	"github.com/arteven/gh-runners-msb/internal/spec"
 )
 
@@ -33,20 +34,31 @@ type Config struct {
 	GitHub   github.Port
 	// Backend is the resolved msb Backend, shown in the banner. Sandboxes must
 	// already be a context pinned to it.
-	Backend   msbprofile.Backend
+	Backend msbprofile.Backend
+	// Plan is the banner's remote plan line; empty on local.
+	Plan      string
 	Sandboxes *microsandbox.Sandboxes
 	Out, Err  io.Writer
 	// StateDir holds the per-Pool lock file (identity.StateDir()).
 	StateDir string
 	// RetryDelay is the fixed wait after a failed iteration (default 5 s).
 	RetryDelay time.Duration
+	// LogDir is where each Runner's directory goes. Required: Run creates it
+	// 0700 when missing and uses it as-is otherwise.
+	LogDir string
 
 	now func() time.Time // tests only
 }
 
 const (
 	destroyTimeout = 60 * time.Second
-	tailLines      = 40
+	// copyTimeout bounds the diagnostics copy-out. It is best effort.
+	copyTimeout = 20 * time.Second
+	// logMaxAge and pruneEvery set retention: this Pool's directories older
+	// than logMaxAge are removed at start and every pruneEvery.
+	logMaxAge  = 7 * 24 * time.Hour
+	pruneEvery = time.Hour
+	tailLines  = 40
 	// selfTestTimeout bounds the guest script: 90 s for Docker plus the curls,
 	// with slack. A hung guest is a failed Self-test, not a hung Pool.
 	selfTestTimeout = 3 * time.Minute
@@ -62,6 +74,9 @@ func Run(parent context.Context, cfg Config) error {
 	if cfg.RetryDelay == 0 {
 		cfg.RetryDelay = 5 * time.Second
 	}
+	if cfg.LogDir == "" {
+		return errors.New("pool needs a log directory")
+	}
 	if cfg.Image == "" {
 		cfg.Image = spec.DefaultImage
 	}
@@ -73,6 +88,10 @@ func Run(parent context.Context, cfg Config) error {
 		now = time.Now
 	}
 	con := &console{out: cfg.Out, err: cfg.Err, now: now}
+	logs, err := runlog.Open(cfg.LogDir)
+	if err != nil {
+		return err
+	}
 
 	// Before anything that can destroy a sandbox: one Pool per Pool ID.
 	lock, err := acquireLock(cfg)
@@ -83,7 +102,8 @@ func Run(parent context.Context, cfg Config) error {
 
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	p := &runner{cfg: cfg, con: con, spec: spec.Local(cfg.Sizes, cfg.Image, cfg.Identity.ID), cancel: cancel}
+	p := &runner{cfg: cfg, con: con, spec: newSpec(cfg), cancel: cancel, logs: logs}
+	p.prune()
 	// Startup Cleanup: remove a crashed Pool's leftovers. A Ctrl-C during it is a
 	// clean stop once in-flight destroys finish.
 	if ctx.Err() == nil {
@@ -110,8 +130,23 @@ func Run(parent context.Context, cfg Config) error {
 	}
 	con.info("pool", "Maintaining %d slots for %s; label %s", cfg.Slots, cfg.Repo, cfg.Label)
 	con.info("pool", "backend: %s", cfg.Backend)
+	if cfg.Plan != "" {
+		con.info("pool", "%s", cfg.Plan)
+	}
 
 	var wg sync.WaitGroup
+	wg.Go(func() {
+		t := time.NewTicker(pruneEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				p.prune()
+			}
+		}
+	})
 	for slot := 1; slot <= cfg.Slots; slot++ {
 		wg.Go(func() { p.slot(ctx, slot) })
 	}
@@ -124,11 +159,86 @@ func Run(parent context.Context, cfg Config) error {
 	return nil
 }
 
+// newSpec picks the sandbox spec for the Backend. The zero Kind is local.
+func newSpec(cfg Config) spec.Spec {
+	if cfg.Backend.Kind == msbprofile.Remote {
+		return spec.Remote(cfg.Sizes, cfg.Image, cfg.Identity.ID)
+	}
+	return spec.Local(cfg.Sizes, cfg.Image, cfg.Identity.ID)
+}
+
 type runner struct {
 	cfg    Config
 	con    *console
 	spec   spec.Spec
 	cancel context.CancelCauseFunc
+	logs   *runlog.Root
+}
+
+// prune applies retention to this Pool's log directories. Failures are only
+// warnings: stale logs must never stop the Pool.
+func (p *runner) prune() {
+	if _, err := runlog.Prune(p.logs.Dir(), p.cfg.Identity.Prefix(), logMaxAge, p.con.now()); err != nil {
+		p.con.warn("pool", "prune logs: %v", err)
+	}
+}
+
+// runnerLog is one Runner's event log: every line goes to the console and to
+// that Runner's host.log, in the same format. It is used only from the
+// Runner's own goroutine, so host needs no extra locking (console has its own).
+type runnerLog struct {
+	con  *console
+	who  string
+	host io.Writer
+}
+
+func (l *runnerLog) info(format string, args ...any) {
+	l.con.info(l.who, format, args...)
+	l.con.line(l.host, l.who, format, args...)
+}
+
+// warnFileOnly records a line in host.log only. The caller returns the error,
+// and the Slot loop prints it on the console.
+func (l *runnerLog) warnFileOnly(format string, args ...any) {
+	l.con.line(l.host, l.who, format, args...)
+}
+
+func (l *runnerLog) warn(format string, args ...any) {
+	l.con.warn(l.who, format, args...)
+	l.con.line(l.host, l.who, format, args...)
+}
+
+// copyDiagnostics best-effort copies dockerd.log and _diag out of sb into the
+// Runner's directory. It uses its own 20 s context, not the Pool's, so it also
+// runs after Ctrl-C. Anything that goes wrong is one warning; whatever was
+// extracted is kept.
+func (p *runner) copyDiagnostics(l *runnerLog, rd *runlog.Runner, sb *microsandbox.Sandbox) {
+	ctx, cancel := context.WithTimeout(context.Background(), copyTimeout)
+	defer cancel()
+	pr, pw := io.Pipe()
+	var extractErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		extractErr = rd.ExtractDiagnostics(pr)
+		// Unblock the guest side if extraction stopped early.
+		pr.CloseWithError(errors.New("extraction stopped"))
+	}()
+	copyErr := guest.CopyDiagnostics(ctx, sb, pw, l.host)
+	pw.CloseWithError(copyErr)
+	<-done
+	if err := errors.Join(copyErr, extractErr); err != nil {
+		l.warn("copy diagnostics from %s: %v", sb.Name(), err)
+	}
+}
+
+// dockerLoopMiB is the size of the loop-mounted docker file the guest script
+// makes, or 0 when the Backend mounts a volume instead.
+func (p *runner) dockerLoopMiB() uint32 {
+	if p.spec.DockerLoop {
+		return p.spec.DockerMiB
+	}
+	return 0
 }
 
 // fatalError marks the cause of a Pool-wide stop, so Run can tell it from a
@@ -155,9 +265,19 @@ func (p *runner) slot(ctx context.Context, n int) {
 	}
 }
 
-// iterate is one Runner's life: create, register, run, destroy, deregister.
+// iterate is one Runner's life: create, register, run, copy out diagnostics,
+// destroy, deregister.
 func (p *runner) iterate(ctx context.Context, n int, who string) error {
 	name := p.cfg.Identity.RunnerName(n)
+
+	// Opened before Create, so a create error is recorded too. If it cannot be
+	// made nothing has been created yet, and the Slot retries.
+	rd, err := p.logs.Runner(name)
+	if err != nil {
+		return fmt.Errorf("log directory for %s: %w", name, err)
+	}
+	defer rd.Close()
+	l := &runnerLog{con: p.con, who: who, host: rd.Host}
 
 	// Never cancel a create: superradcompany/microsandbox#1687. Abandoned
 	// creates are handled by a later ticket (#36).
@@ -167,44 +287,69 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 		if microsandbox.IsKind(err, microsandbox.ErrRuntimeNotInstalled) {
 			p.fatal(fmt.Errorf("msb is not installed; install it with: %s", MsbInstallCmd))
 		}
-		return fmt.Errorf("create %s: %w", name, err)
+		err = fmt.Errorf("create %s: %w", name, err)
+		l.warnFileOnly("%v", err)
+		return err
 	}
 
 	var runnerID int64
 	var code int
 	var runErr error
+	var stopped string // why the Backend ended the sandbox, when it did
 	logs := &tail{n: tailLines}
 	if ctx.Err() == nil {
 		var jit github.JITConfig
 		jit, runErr = p.cfg.GitHub.GenerateJITConfig(ctx, name, []string{"self-hosted", p.cfg.Label})
 		if runErr == nil {
 			runnerID = jit.RunnerID
-			p.con.info(who, "runner %s started", name)
-			code, runErr = guest.Run(ctx, sb, jit.Encoded, logs)
+			l.info("runner %s started", name)
+			began := time.Now()
+			code, runErr = guest.Run(ctx, sb, jit.Encoded, p.dockerLoopMiB(), io.MultiWriter(rd.Host, logs))
+			// Ask before destroy, which erases the evidence. Only for an
+			// abnormal end of the guest script, not for JIT or create errors.
+			if (runErr != nil || code != 0) && ctx.Err() == nil {
+				stopped = p.probeStop(sb, time.Since(began))
+			}
 		}
 	}
+	if runErr != nil {
+		l.warnFileOnly("%v", runErr)
+	}
 
-	// Explicit order, not defers (LIFO would reverse it): destroy the VM,
-	// then deregister. Both use non-cancelled contexts so Ctrl-C leaks nothing.
-	p.destroy(who, sb)
-	p.deregister(who, runnerID)
+	// Explicit order, not defers (LIFO would reverse it): copy the evidence out
+	// while the VM exists, destroy it, then deregister. All use non-cancelled
+	// contexts so Ctrl-C leaks nothing.
+	p.copyDiagnostics(l, rd, sb)
+	p.destroy(l, sb)
+	p.deregister(l, runnerID)
 
 	switch {
 	case runErr != nil:
-		return runErr
+		return withReason(runErr, stopped)
 	case ctx.Err() != nil:
 		return nil
 	case code == 0:
-		p.con.info(who, "runner finished; replacing VM")
+		l.info("runner finished; replacing VM")
 	default:
-		for _, l := range logs.Lines() {
-			p.con.warn(who, "  | %s", l)
+		for _, line := range logs.Lines() {
+			p.con.warn(who, "  | %s", line)
 		}
 		// An error, so the slot waits RetryDelay: a Runner that dies at once
 		// must not turn the Slot into a hot create loop.
-		return fmt.Errorf("runner exited with status %d", code)
+		err := withReason(fmt.Errorf("runner exited with status %d (logs: %s)", code, rd.Dir), stopped)
+		l.warnFileOnly("%v", err)
+		return err
 	}
 	return nil
+}
+
+// withReason appends the Backend's stop reason to err; one line per failed
+// Runner is what the Slot logs.
+func withReason(err error, reason string) error {
+	if reason == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, reason)
 }
 
 // selfTest runs the Self-test in one unregistered sandbox built exactly like a
@@ -215,7 +360,13 @@ func (p *runner) selfTest(ctx context.Context) error {
 	// Slots count from 1, so slot 0 is never a Runner. The name carries the Pool
 	// prefix, so startup Cleanup removes it if the Pool crashed mid-Self-test.
 	name := p.cfg.Identity.RunnerName(0)
-	p.con.info(who, "self-test: starting")
+	rd, err := p.logs.Runner(name)
+	if err != nil {
+		return fmt.Errorf("self-test failed: log directory for %s: %w", name, err)
+	}
+	defer rd.Close()
+	l := &runnerLog{con: p.con, who: who, host: rd.Host}
+	l.info("self-test: starting")
 
 	// Never cancel a create: superradcompany/microsandbox#1687.
 	sb, err := p.cfg.Sandboxes.Create(context.WithoutCancel(ctx), name, p.spec.Options()...)
@@ -223,33 +374,42 @@ func (p *runner) selfTest(ctx context.Context) error {
 		if microsandbox.IsKind(err, microsandbox.ErrRuntimeNotInstalled) {
 			return fmt.Errorf("msb is not installed; install it with: %s", MsbInstallCmd)
 		}
-		return fmt.Errorf("self-test failed: create %s: %w", name, err)
+		err = fmt.Errorf("self-test failed: create %s (logs: %s): %w", name, rd.Dir, err)
+		l.warnFileOnly("%v", err)
+		return err
 	}
-	defer p.destroy(who, sb)
+	// Copy out before destroy: on a failure dockerd.log is the evidence.
+	defer func() {
+		p.copyDiagnostics(l, rd, sb)
+		p.destroy(l, sb)
+	}()
 
 	logs := &tail{n: tailLines}
 	runCtx, cancel := context.WithTimeout(ctx, selfTestTimeout)
 	defer cancel()
-	code, err := guest.SelfTest(runCtx, sb, logs)
+	code, err := guest.SelfTest(runCtx, sb, p.dockerLoopMiB(), io.MultiWriter(rd.Host, logs))
 	if ctx.Err() != nil {
 		return nil
 	}
 	if err == nil && code == 0 {
-		p.con.info(who, "self-test passed")
+		l.info("self-test passed")
 		return nil
 	}
-	for _, l := range logs.Lines() {
-		p.con.warn(who, "  | %s", l)
+	for _, line := range logs.Lines() {
+		p.con.warn(who, "  | %s", line)
 	}
 	if err != nil {
-		return fmt.Errorf("self-test failed: %w", err)
+		err = fmt.Errorf("self-test failed (logs: %s): %w", rd.Dir, err)
+	} else {
+		err = fmt.Errorf("self-test failed: script exited with status %d (logs: %s)", code, rd.Dir)
 	}
-	return fmt.Errorf("self-test failed: script exited with status %d", code)
+	l.warnFileOnly("%v", err)
+	return err
 }
 
-func (p *runner) destroy(who string, sb *microsandbox.Sandbox) {
+func (p *runner) destroy(l *runnerLog, sb *microsandbox.Sandbox) {
 	if err := p.destroyOne(sb); err != nil {
-		p.con.warn(who, "destroy %s: %v", sb.Name(), err)
+		l.warn("destroy %s: %v", sb.Name(), err)
 	}
 }
 
@@ -265,12 +425,12 @@ func (p *runner) destroyOne(sb *microsandbox.Sandbox) error {
 	return nil
 }
 
-func (p *runner) deregister(who string, id int64) {
+func (p *runner) deregister(l *runnerLog, id int64) {
 	if id == 0 {
 		return
 	}
 	// The port applies its own 30 s timeout.
 	if err := p.cfg.GitHub.DeleteRunner(context.Background(), id); err != nil {
-		p.con.warn(who, "deregister runner %d: %v", id, err)
+		l.warn("deregister runner %d: %v", id, err)
 	}
 }
