@@ -11,9 +11,11 @@ import (
 
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/spf13/cobra"
+	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 
 	"github.com/arteven/gh-runners-msb/internal/github"
 	"github.com/arteven/gh-runners-msb/internal/identity"
+	"github.com/arteven/gh-runners-msb/internal/msbprofile"
 	"github.com/arteven/gh-runners-msb/internal/pool"
 	"github.com/arteven/gh-runners-msb/internal/size"
 	"github.com/arteven/gh-runners-msb/internal/spec"
@@ -101,29 +103,7 @@ type upOptions struct {
 }
 
 func runUp(cmd *cobra.Command, o upOptions) error {
-	repo, err := resolveRepo(o.repo)
-	if err != nil {
-		return err
-	}
-	if err := checkHost(repo); err != nil {
-		return err
-	}
-
-	dir, err := identity.DefaultDir()
-	if err != nil {
-		return fmt.Errorf("locating config dir: %w", err)
-	}
-	installID, err := identity.LoadOrCreateInstallID(dir)
-	if err != nil {
-		return fmt.Errorf("reading install ID: %w", err)
-	}
-	id := identity.NewPool(installID, repo.Host+"/"+repo.Owner+"/"+repo.Name, o.label)
-
-	backend, err := resolveBackend()
-	if err != nil {
-		return err
-	}
-	sandboxes, err := pinBackend(backend)
+	t, err := resolveTarget(o.repo, o.label)
 	if err != nil {
 		return err
 	}
@@ -131,23 +111,71 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	gh := github.New(repo)
-	if err := checkGitHub(ctx, gh, displayRepo(repo), o.allowPublic); err != nil {
+	gh := github.New(t.repo)
+	rule := publicRefuse
+	if o.allowPublic {
+		rule = publicAllow
+	}
+	if err := checkGitHub(ctx, gh, displayRepo(t.repo), rule); err != nil {
 		return err
+	}
+	stateDir, err := identity.StateDir()
+	if err != nil {
+		return fmt.Errorf("locating state dir: %w", err)
 	}
 
 	return pool.Run(ctx, pool.Config{
 		Slots:     o.slots,
 		Label:     o.label,
 		Sizes:     o.sizes,
-		Repo:      displayRepo(repo),
-		Identity:  id,
+		Repo:      displayRepo(t.repo),
+		Identity:  t.id,
 		GitHub:    gh,
-		Backend:   backend,
-		Sandboxes: sandboxes,
+		Backend:   t.backend,
+		Sandboxes: t.sandboxes,
+		StateDir:  stateDir,
 		Out:       cmd.OutOrStdout(),
 		Err:       cmd.ErrOrStderr(),
 	})
+}
+
+// target is what `up` and `cleanup` both resolve before touching GitHub or
+// msb, so the two verbs always agree on the Pool ID.
+type target struct {
+	repo      repository.Repository
+	id        identity.Pool
+	backend   msbprofile.Backend
+	sandboxes *microsandbox.Sandboxes
+}
+
+// resolveTarget resolves the repository, checks the host, derives the Pool ID
+// and pins the active Backend.
+func resolveTarget(repoFlag, label string) (target, error) {
+	repo, err := resolveRepo(repoFlag)
+	if err != nil {
+		return target{}, err
+	}
+	if err := checkHost(repo); err != nil {
+		return target{}, err
+	}
+	dir, err := identity.DefaultDir()
+	if err != nil {
+		return target{}, fmt.Errorf("locating config dir: %w", err)
+	}
+	installID, err := identity.LoadOrCreateInstallID(dir)
+	if err != nil {
+		return target{}, fmt.Errorf("reading install ID: %w", err)
+	}
+	id := identity.NewPool(installID, repo.Host+"/"+repo.Owner+"/"+repo.Name, label)
+	backend, err := resolveBackend()
+	if err != nil {
+		return target{}, err
+	}
+	sandboxes, err := pinBackend(backend)
+	if err != nil {
+		return target{}, err
+	}
+	return target{repo: repo, id: id, backend: backend, sandboxes: sandboxes}, nil
 }
 
 // resolveRepo uses -R when given; otherwise go-gh's Current, which already
