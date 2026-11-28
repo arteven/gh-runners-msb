@@ -87,15 +87,15 @@ func Run(parent context.Context, cfg Config) error {
 	// Startup Cleanup: remove a crashed Pool's leftovers. A Ctrl-C during it is a
 	// clean stop once in-flight destroys finish.
 	if ctx.Err() == nil {
-		sbs, regs, err := p.cleanup(ctx)
+		res, err := p.cleanup(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if sbs > 0 || regs > 0 {
-			con.info("pool", "removed %d leftover sandboxes and %d registrations", sbs, regs)
+		if res.found() > 0 {
+			con.info("pool", "removed %d leftover sandboxes and %d registrations", res.sandboxes, res.registrations)
 		}
 	}
 	// Prove a Runner can start before filling any Slot. A Ctrl-C during it is a

@@ -403,13 +403,15 @@ func TestCleanupRemovesOnlyThisPoolsLeftovers(t *testing.T) {
 }
 
 // Startup Cleanup removes a leftover and its registration before the Pool
-// fills its Slots, and the Pool's lock refuses a second Run and a Cleanup
+// fills its Slots (leaving another Pool ID's sandbox alone), and the Pool's lock refuses a second Run and a Cleanup
 // without destroying the live Runner.
 func TestStartupCleanupAndLock(t *testing.T) {
 	sandboxes, backend := localSandboxes(t)
 	gh := &githubtest.Fake{}
 	id := identity.NewPool("integration-install", "github.com/o/startup", "msb-docker")
 	leftover, leftoverReg := seedLeftover(t, sandboxes, gh, id, 2)
+	other := identity.NewPool("integration-install-other", "github.com/o/startup", "msb-docker")
+	otherName, otherReg := seedLeftover(t, sandboxes, gh, other, 1)
 	stateDir := t.TempDir()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -430,14 +432,24 @@ func TestStartupCleanupAndLock(t *testing.T) {
 		}
 	})
 
-	// The leftover was registered first (ID 1); the live Runner is the next one.
-	eventually(t, "the live Runner to register", 3*time.Minute, func() bool { return len(gh.Registrations()) >= 2 })
-	live := gh.Registrations()[1]
+	// The leftover and the other Pool's sandbox were registered first (IDs 1 and
+	// 2); the live Runner is the next one.
+	eventually(t, "the live Runner to register", 3*time.Minute, func() bool { return len(gh.Registrations()) >= 3 })
+	live := gh.Registrations()[2]
 	if _, err := sandboxes.Get(ctx, leftover); !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
 		t.Errorf("leftover sandbox survived startup Cleanup (Get err %v)", err)
 	}
 	if !contains(gh.Deleted(), leftoverReg) {
 		t.Errorf("leftover registration %d not deleted; deleted = %v", leftoverReg, gh.Deleted())
+	}
+	// Another Pool ID's sandbox and registration survive startup Cleanup.
+	sbOther, err := sandboxes.Get(ctx, otherName)
+	if err != nil {
+		t.Fatalf("startup Cleanup touched another Pool's sandbox: %v", err)
+	}
+	sbOther.Close()
+	if contains(gh.Deleted(), otherReg) {
+		t.Errorf("startup Cleanup deleted another Pool's registration %d; deleted = %v", otherReg, gh.Deleted())
 	}
 	if !strings.Contains(out.String(), "removed 1 leftover sandboxes and 1 registrations") {
 		t.Errorf("console lacks the startup Cleanup line:\n%s", out.String())

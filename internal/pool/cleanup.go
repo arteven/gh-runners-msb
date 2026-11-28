@@ -59,31 +59,40 @@ func Cleanup(ctx context.Context, cfg Config) error {
 	con.info(who, "cleanup: Pool %s for %s; label %s", cfg.Identity.ID, cfg.Repo, cfg.Label)
 	con.info(who, "backend: %s", cfg.Backend)
 	p := &runner{cfg: cfg, con: con}
-	sbs, regs, err := p.cleanup(ctx)
+	res, err := p.cleanup(ctx)
 	if err != nil {
 		return err
 	}
-	if sbs == 0 && regs == 0 {
+	if res.found() == 0 {
 		con.info(who, "nothing to clean")
 		return nil
 	}
 	con.info(who, "cleaned Pool %s (%s / label %s) on %s: %d sandboxes destroyed, %d registrations deleted",
-		cfg.Identity.ID, cfg.Repo, cfg.Label, cfg.Backend.Kind, sbs, regs)
+		cfg.Identity.ID, cfg.Repo, cfg.Label, cfg.Backend.Kind, res.sandboxes, res.registrations)
 	return nil
 }
 
+// cleanupResult counts what a cleanup found and what it removed. Found counts
+// leftovers whether or not removing them worked.
+type cleanupResult struct {
+	sandboxes, registrations           int // removed
+	sandboxesFound, registrationsFound int
+}
+
+func (r cleanupResult) found() int { return r.sandboxesFound + r.registrationsFound }
+
 // cleanup destroys every sandbox of this Pool, then deletes its Runner
-// registrations. The caller holds the Pool lock. It returns how many sandboxes
-// were destroyed and registrations deleted. If any sandbox survives it stops
-// before touching registrations: that sandbox may still be running its
-// registered Runner. A cancelled ctx starts no further work; in-flight
-// destroys finish.
-func (p *runner) cleanup(ctx context.Context) (sandboxes, registrations int, err error) {
+// registrations. The caller holds the Pool lock. If any sandbox survives it
+// stops before touching registrations: that sandbox may still be running its
+// registered Runner. Failing to list or delete registrations is only logged.
+// A cancelled ctx starts no further work; in-flight destroys finish.
+func (p *runner) cleanup(ctx context.Context) (res cleanupResult, err error) {
 	const who = "pool"
 	owned, err := p.listOwned(ctx)
 	if err != nil {
-		return 0, 0, err
+		return res, err
 	}
+	res.sandboxesFound = len(owned)
 
 	var (
 		wg     sync.WaitGroup
@@ -103,37 +112,39 @@ func (p *runner) cleanup(ctx context.Context) (sandboxes, registrations int, err
 				failed = append(failed, sb.Name())
 				p.con.warn(who, "destroy %s: %v", sb.Name(), derr)
 			} else {
-				sandboxes++
+				res.sandboxes++
 			}
 		})
 	}
 	wg.Wait()
 	if len(failed) > 0 {
 		slices.Sort(failed)
-		return sandboxes, 0, fmt.Errorf("could not destroy leftover sandboxes: %s; re-run to retry", strings.Join(failed, ", "))
+		return res, fmt.Errorf("could not destroy leftover sandboxes: %s; re-run to retry", strings.Join(failed, ", "))
 	}
 	if ctx.Err() != nil {
-		return sandboxes, 0, ctx.Err()
+		return res, ctx.Err()
 	}
 
 	runners, err := p.cfg.GitHub.ListRunners(ctx)
 	if err != nil {
-		return sandboxes, 0, fmt.Errorf("list runners: %w", err)
+		p.con.warn(who, "skipping registration cleanup: %v", err)
+		return res, nil
 	}
 	for _, r := range runners {
 		if !p.cfg.Identity.Owns(r.Name) {
 			continue
 		}
+		res.registrationsFound++
 		if ctx.Err() != nil {
-			return sandboxes, registrations, ctx.Err()
+			return res, ctx.Err()
 		}
 		if derr := p.cfg.GitHub.DeleteRunner(ctx, r.ID); derr != nil {
 			p.con.warn(who, "delete registration %s (%d): %v", r.Name, r.ID, derr)
 			continue
 		}
-		registrations++
+		res.registrations++
 	}
-	return sandboxes, registrations, nil
+	return res, nil
 }
 
 // listOwned returns open handles to this Pool's sandboxes on the pinned
