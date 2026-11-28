@@ -18,6 +18,7 @@ package pool_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/arteven/gh-runners-msb/internal/msbprofile"
 	"github.com/arteven/gh-runners-msb/internal/pool"
+	"github.com/arteven/gh-runners-msb/internal/spec"
 )
 
 // A localhost/ tag keeps msb from ever looking up registry credentials.
@@ -132,7 +134,7 @@ func TestOneSlotFullLifecycle(t *testing.T) {
 		done <- pool.Run(ctx, pool.Config{
 			Slots: 1, Label: "msb-docker", Repo: "o/r", Identity: id, Image: testImage,
 			GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-			RetryDelay: time.Second,
+			RetryDelay: time.Second, StateDir: t.TempDir(),
 		})
 	}()
 	stopped := false
@@ -287,7 +289,7 @@ func TestSelfTestFailureStopsThePool(t *testing.T) {
 	err = pool.Run(ctx, pool.Config{
 		Slots: 1, Label: "msb-docker", Repo: "o/bad", Identity: id, Image: testBadImage,
 		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-		RetryDelay: time.Second,
+		RetryDelay: time.Second, StateDir: t.TempDir(),
 	})
 	if err == nil || !strings.Contains(err.Error(), "self-test failed") {
 		t.Fatalf("Run = %v, want a self-test failure", err)
@@ -307,6 +309,167 @@ func TestSelfTestFailureStopsThePool(t *testing.T) {
 	}
 	if len(page.Sandboxes) != 0 {
 		t.Errorf("%d sandboxes left behind", len(page.Sandboxes))
+	}
+}
+
+// seedLeftover creates an idle sandbox named for slot of id, built with the
+// real spec so it carries the Pool label, and registers the same name on gh.
+// Nothing runs in it: the start-up script only runs through ExecStream.
+func seedLeftover(t *testing.T, sandboxes *microsandbox.Sandboxes, gh *githubtest.Fake, id identity.Pool, slot int) (name string, regID int64) {
+	t.Helper()
+	name = id.RunnerName(slot)
+	sb, err := sandboxes.Create(context.Background(), name, spec.Local(spec.Defaults, testImage, id.ID).Options()...)
+	if err != nil {
+		t.Fatalf("create leftover %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		sb.Destroy(context.Background())
+		sb.Close()
+	})
+	jit, err := gh.GenerateJITConfig(context.Background(), name, []string{"self-hosted", "msb-docker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return name, jit.RunnerID
+}
+
+func localSandboxes(t *testing.T) (*microsandbox.Sandboxes, msbprofile.Backend) {
+	t.Helper()
+	backend, err := msbprofile.Resolve(msbprofile.Input{Env: os.LookupEnv, ManagedPath: filepath.Join(t.TempDir(), "none.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc, err := microsandbox.NewLocalContext(microsandbox.LocalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lc.Sandboxes(), backend
+}
+
+func contains(ids []int64, id int64) bool {
+	for _, d := range ids {
+		if d == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Cleanup removes only this Pool ID's leftovers: another Pool's sandbox and
+// registration survive. A second Cleanup finds nothing.
+func TestCleanupRemovesOnlyThisPoolsLeftovers(t *testing.T) {
+	sandboxes, backend := localSandboxes(t)
+	gh := &githubtest.Fake{}
+	a := identity.NewPool("integration-install-a", "github.com/o/r", "msb-docker")
+	b := identity.NewPool("integration-install-b", "github.com/o/r", "msb-docker")
+	nameA, regA := seedLeftover(t, sandboxes, gh, a, 1)
+	nameB, regB := seedLeftover(t, sandboxes, gh, b, 1)
+
+	var out, errOut syncBuf
+	cfg := pool.Config{
+		Label: "msb-docker", Repo: "o/r", Identity: a, GitHub: gh, Backend: backend, Sandboxes: sandboxes,
+		StateDir: t.TempDir(), Out: &out, Err: &errOut,
+	}
+	if err := pool.Cleanup(context.Background(), cfg); err != nil {
+		t.Fatalf("Cleanup: %v\n%s", err, errOut.String())
+	}
+
+	if _, err := sandboxes.Get(context.Background(), nameA); !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
+		t.Errorf("Pool A's leftover still exists (Get err %v)", err)
+	}
+	sbB, err := sandboxes.Get(context.Background(), nameB)
+	if err != nil {
+		t.Fatalf("Pool B's sandbox was touched: %v", err)
+	}
+	sbB.Close()
+	if d := gh.Deleted(); !contains(d, regA) || contains(d, regB) {
+		t.Errorf("deleted registrations = %v, want only %d (not %d)", d, regA, regB)
+	}
+	want := fmt.Sprintf("cleaned Pool %s (o/r / label msb-docker) on local: 1 sandboxes destroyed, 1 registrations deleted", a.ID)
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("output lacks %q:\n%s", want, out.String())
+	}
+	if !strings.Contains(out.String(), "backend: local") {
+		t.Errorf("output lacks the backend header:\n%s", out.String())
+	}
+
+	out.buf.Reset()
+	if err := pool.Cleanup(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "nothing to clean") {
+		t.Errorf("second Cleanup output:\n%s", out.String())
+	}
+}
+
+// Startup Cleanup removes a leftover and its registration before the Pool
+// fills its Slots, and the Pool's lock refuses a second Run and a Cleanup
+// without destroying the live Runner.
+func TestStartupCleanupAndLock(t *testing.T) {
+	sandboxes, backend := localSandboxes(t)
+	gh := &githubtest.Fake{}
+	id := identity.NewPool("integration-install", "github.com/o/startup", "msb-docker")
+	leftover, leftoverReg := seedLeftover(t, sandboxes, gh, id, 2)
+	stateDir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errOut syncBuf
+	cfg := pool.Config{
+		Slots: 1, Label: "msb-docker", Repo: "o/startup", Identity: id, Image: testImage,
+		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
+		RetryDelay: time.Second, StateDir: stateDir,
+	}
+	done := make(chan error, 1)
+	go func() { done <- pool.Run(ctx, cfg) }()
+	stopped := false
+	t.Cleanup(func() {
+		cancel()
+		if !stopped {
+			<-done
+		}
+	})
+
+	// The leftover was registered first (ID 1); the live Runner is the next one.
+	eventually(t, "the live Runner to register", 3*time.Minute, func() bool { return len(gh.Registrations()) >= 2 })
+	live := gh.Registrations()[1]
+	if _, err := sandboxes.Get(ctx, leftover); !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
+		t.Errorf("leftover sandbox survived startup Cleanup (Get err %v)", err)
+	}
+	if !contains(gh.Deleted(), leftoverReg) {
+		t.Errorf("leftover registration %d not deleted; deleted = %v", leftoverReg, gh.Deleted())
+	}
+	if !strings.Contains(out.String(), "removed 1 leftover sandboxes and 1 registrations") {
+		t.Errorf("console lacks the startup Cleanup line:\n%s", out.String())
+	}
+
+	// While the Pool holds the lock, both a second Run and Cleanup refuse.
+	wantErr := fmt.Sprintf("already running (pid %d)", os.Getpid())
+	if err := pool.Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("second Run = %v, want it to contain %q", err, wantErr)
+	}
+	if err := pool.Cleanup(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("Cleanup = %v, want it to contain %q", err, wantErr)
+	}
+	sb, err := sandboxes.Get(ctx, live.Name)
+	if err != nil {
+		t.Fatalf("the refused Run or Cleanup destroyed the live Runner: %v", err)
+	}
+	sb.Close()
+
+	cancel()
+	select {
+	case err := <-done:
+		stopped = true
+		if err != nil {
+			t.Errorf("Run returned %v", err)
+		}
+	case <-time.After(3 * time.Minute):
+		t.Fatal("Run did not return after cancel")
+	}
+	// The lock is released with the Pool.
+	if err := pool.Cleanup(context.Background(), cfg); err != nil {
+		t.Errorf("Cleanup after the Pool stopped: %v", err)
 	}
 }
 
