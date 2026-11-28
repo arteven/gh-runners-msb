@@ -547,7 +547,13 @@ func (p *runner) destroy(l *runnerLog, sb *microsandbox.Sandbox) {
 // destroyOne destroys and closes sb on a non-cancellable, bounded context, so a
 // signal never aborts it. A sandbox that is already gone counts as destroyed.
 func (p *runner) destroyOne(sb *microsandbox.Sandbox) error {
-	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.destroyTimeout)
+	// Cleanup builds its runner without Run's defaults, so a zero timeout here
+	// would expire at once.
+	timeout := p.cfg.destroyTimeout
+	if timeout == 0 {
+		timeout = defaultDestroyTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	defer sb.Close()
 	if err := sb.Destroy(ctx); err != nil && !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
