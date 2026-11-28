@@ -334,6 +334,11 @@ func (p *runner) startSelfTest(ctx context.Context) error {
 	st := p.spec
 	st.PullPolicy = microsandbox.PullPolicyAlways
 	err := p.selfTest(ctx, st)
+	// The create runs under WithoutCancel, so a Ctrl-C during a slow pull only
+	// shows up here. It is a clean stop: no not-cached error, no second Self-test.
+	if err != nil && ctx.Err() != nil {
+		return nil
+	}
 	var ce *createError
 	if err == nil || !local || !errors.As(err, &ce) {
 		return err
