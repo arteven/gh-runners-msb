@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/spf13/pflag"
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 )
 
@@ -35,21 +37,64 @@ func TestVersionFlagReportsExtensionSDKAndImageContract(t *testing.T) {
 	}
 }
 
-func TestCleanupIsStillAStub(t *testing.T) {
-	cmd := NewRootCmd("dev")
-	cmd.SetArgs([]string{"cleanup"})
-	err := cmd.Execute()
-	if err == nil || !strings.Contains(err.Error(), "not implemented yet") {
-		t.Errorf("cleanup: want not-implemented error, got %v", err)
+// emptyHome points every place up or cleanup could touch at one empty dir.
+func emptyHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "MSB_HOME"} {
+		t.Setenv(k, home)
+	}
+	return home
+}
+
+func TestCleanupRejectsUpOnlyFlags(t *testing.T) {
+	home := emptyHome(t)
+	for _, flag := range [][]string{
+		{"--slots", "2"}, {"--cpus", "1"}, {"--memory", "1G"}, {"--disk", "3G"}, {"--docker-disk", "1G"},
+		{"--allow-public-repo"}, {"--image", "x"}, {"--logs", "d"},
+	} {
+		cmd := NewRootCmd("dev")
+		cmd.SetArgs(append([]string{"cleanup", "-R", "o/r"}, flag...))
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+			t.Errorf("cleanup %v: err = %v, want unknown flag", flag, err)
+		}
+	}
+	if entries, _ := os.ReadDir(home); len(entries) != 0 {
+		t.Errorf("cleanup touched the filesystem: %v", entries)
+	}
+}
+
+func TestCleanupDeclaresOnlyRepoAndLabel(t *testing.T) {
+	cmd := newCleanupCmd()
+	var got []string
+	cmd.Flags().VisitAll(func(f *pflag.Flag) { got = append(got, f.Name) })
+	slices.Sort(got)
+	if want := []string{"label", "repo"}; !slices.Equal(got, want) {
+		t.Errorf("flags = %v, want %v", got, want)
+	}
+}
+
+func TestCleanupValidatesBeforeAnyIO(t *testing.T) {
+	home := emptyHome(t)
+	for _, args := range [][]string{
+		{"cleanup", "-R", "o/r", "--label", " "},
+		{"cleanup", "-R", "ghe.example.com/o/r"},
+	} {
+		cmd := NewRootCmd("dev")
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil {
+			t.Errorf("%v: want error", args)
+		}
+	}
+	if entries, _ := os.ReadDir(home); len(entries) != 0 {
+		t.Errorf("cleanup touched the filesystem: %v", entries)
 	}
 }
 
 func TestUpRejectsBadFlagsBeforeAnyIO(t *testing.T) {
 	// Point every place up could touch at an empty dir, then check nothing appears.
-	home := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", home)
-	t.Setenv("HOME", home)
-	t.Setenv("MSB_HOME", home)
+	home := emptyHome(t)
 
 	for _, args := range [][]string{
 		{"up", "-R", "o/r", "--slots", "0"},

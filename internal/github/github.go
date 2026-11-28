@@ -34,6 +34,12 @@ type JITConfig struct {
 	RunnerID int64
 }
 
+// Runner is one registered Runner of the repository.
+type Runner struct {
+	ID   int64
+	Name string
+}
+
 // Port is what the Pool needs from GitHub.
 type Port interface {
 	// GenerateJITConfig registers an ephemeral Runner called name.
@@ -41,6 +47,8 @@ type Port interface {
 	// DeleteRunner deregisters a Runner. It returns nil on 2xx and 404, and an
 	// error satisfying errors.Is(err, ErrBusy) on 422.
 	DeleteRunner(ctx context.Context, id int64) error
+	// ListRunners returns every Runner registered on the repository.
+	ListRunners(ctx context.Context) ([]Runner, error)
 	// RepoInfo reports whether the token's user is an admin and whether the
 	// repository is public. Missing fields fail closed: not admin, public.
 	RepoInfo(ctx context.Context) (RepoInfo, error)
@@ -143,6 +151,37 @@ func (a *adapter) DeleteRunner(ctx context.Context, id int64) error {
 		return fmt.Errorf("delete runner %d: %w", id, err)
 	}
 	return nil
+}
+
+const runnersPerPage = 100
+
+func (a *adapter) ListRunners(ctx context.Context) ([]Runner, error) {
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+	c, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	var all []Runner
+	for page := 1; ; page++ {
+		var resp struct {
+			Total   int `json:"total_count"`
+			Runners []struct {
+				ID   int64  `json:"id"`
+				Name string `json:"name"`
+			} `json:"runners"`
+		}
+		p := fmt.Sprintf("repos/%s/%s/actions/runners?per_page=%d&page=%d", a.repo.Owner, a.repo.Name, runnersPerPage, page)
+		if err := c.DoWithContext(ctx, http.MethodGet, p, nil, &resp); err != nil {
+			return nil, fmt.Errorf("list runners: %w", err)
+		}
+		for _, r := range resp.Runners {
+			all = append(all, Runner{ID: r.ID, Name: r.Name})
+		}
+		if len(resp.Runners) < runnersPerPage || len(all) >= resp.Total {
+			return all, nil
+		}
+	}
 }
 
 func (a *adapter) RepoInfo(ctx context.Context) (RepoInfo, error) {
