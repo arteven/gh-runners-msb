@@ -16,6 +16,7 @@ import (
 	"github.com/arteven/gh-runners-msb/internal/github"
 	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/arteven/gh-runners-msb/internal/pool"
+	"github.com/arteven/gh-runners-msb/internal/quotas"
 	"github.com/arteven/gh-runners-msb/internal/runlog"
 	"github.com/arteven/gh-runners-msb/internal/size"
 	"github.com/arteven/gh-runners-msb/internal/spec"
@@ -39,7 +40,11 @@ func newUpCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "up",
 		Short: "Start runners for a repository",
-		Args:  cobra.NoArgs,
+		Long: `Start runners for a repository and keep a fixed number of them ready.
+
+On a remote msb Backend the plan's limits are read first, and settings that can
+never fit are refused. On the msb Free plan, use --slots 1 --cpus 1 --memory 1G.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Validate before any I/O.
 			if slots < 1 {
@@ -154,6 +159,17 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Remote only: refuse settings the plan can never run, before anything else
+	// is asked of GitHub or msb. Warnings print now so a later refusal cannot
+	// hide them.
+	plan, err := quotas.Preflight(ctx, backend, o.slots, o.sizes)
+	if err != nil {
+		return err
+	}
+	for _, w := range plan.Warnings {
+		pool.Warnf(cmd.ErrOrStderr(), "%s", w)
+	}
+
 	gh := github.New(repo)
 	if err := checkGitHub(ctx, gh, displayRepo(repo), o.allowPublic); err != nil {
 		return err
@@ -170,6 +186,7 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		Identity:     id,
 		GitHub:       gh,
 		Backend:      backend,
+		Plan:         plan.Plan,
 		Sandboxes:    sandboxes,
 		LogDir:       logDir,
 		Out:          cmd.OutOrStdout(),

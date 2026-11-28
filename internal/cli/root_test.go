@@ -2,8 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
@@ -103,5 +108,62 @@ func TestUpRefusesNonGitHubHost(t *testing.T) {
 	err := cmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "github.com") {
 		t.Errorf("err = %v, want it to name github.com", err)
+	}
+}
+
+func TestUpRemoteQuotaRefusalStopsBeforeCreatingAnything(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("HOME", home)
+	t.Setenv("MSB_HOME", home)
+	for _, k := range []string{"MSB_PROFILE", "GH_TOKEN", "GITHUB_TOKEN"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		fmt.Fprint(w, `{"max_sandboxes": 3, "max_concurrent_running": 1, "max_vcpus_per_sandbox": 2,
+			"max_memory_mib_per_sandbox": 1024, "max_disk_size_mib_per_sandbox": 32768}`)
+	}))
+	defer srv.Close()
+	t.Setenv("MSB_BACKEND", "remote")
+	t.Setenv("MSB_API_URL", srv.URL)
+	t.Setenv("MSB_API_KEY", "k")
+	t.Setenv("MSB_CONFIG_PATH", filepath.Join(home, "config.json"))
+
+	var out bytes.Buffer
+	cmd := NewRootCmd("dev")
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"up", "-R", "o/r"}) // default --slots 5 and --memory 4G
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "--slots") || !strings.Contains(err.Error(), "--memory") {
+		t.Fatalf("want a refusal naming --slots and --memory, got %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 || seen[0] != "GET /v1/quotas" {
+		t.Errorf("server saw %q, want only GET /v1/quotas", seen)
+	}
+	if strings.Contains(out.String(), "Maintaining") {
+		t.Errorf("the Pool started despite the refusal:\n%s", out.String())
+	}
+}
+
+func TestUpHelpMentionsTheFreePlanSettings(t *testing.T) {
+	var out bytes.Buffer
+	cmd := NewRootCmd("dev")
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"up", "--help"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "--slots 1 --cpus 1 --memory 1G") {
+		t.Errorf("help lacks the Free-plan settings:\n%s", out.String())
 	}
 }
