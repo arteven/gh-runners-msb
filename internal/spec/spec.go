@@ -26,12 +26,15 @@ var Defaults = Sizes{CPUs: 2, MemoryMiB: 4096, DiskMiB: 5120, DockerMiB: 2048}
 
 // Spec is a plain value so tests can compare it; Options maps it onto the SDK.
 type Spec struct {
-	Image       string
-	PullPolicy  microsandbox.PullPolicy
-	CPUs        uint8
-	MemoryMiB   uint32
-	RootMiB     uint32
-	DockerMiB   uint32
+	Image      string
+	PullPolicy microsandbox.PullPolicy
+	CPUs       uint8
+	MemoryMiB  uint32
+	RootMiB    uint32
+	DockerMiB  uint32
+	// DockerLoop means Docker's share is a loop-mounted ext4 file on the root,
+	// made by the guest start-up script, rather than an owned disk volume.
+	DockerLoop  bool
 	Labels      map[string]string
 	MaxDuration time.Duration
 	Ephemeral   bool
@@ -54,6 +57,21 @@ func Local(s Sizes, image, poolID string) Spec {
 	}
 }
 
+// RemoteImageAllowanceMiB is the fixed extra root on remote for the unpacked
+// Runner image, so --disk means the same writable budget as on local.
+const RemoteImageAllowanceMiB = 2048
+
+// Remote is the spec for a Runner on the remote Backend (ADR-0003). It has no
+// owned or disk volumes: root is the disk plus the image allowance, and the
+// guest loop-mounts a sparse ext4 file of DockerMiB at /var/lib/docker.
+// Otherwise it is identical to Local.
+func Remote(s Sizes, image, poolID string) Spec {
+	r := Local(s, image, poolID)
+	r.RootMiB = s.DiskMiB + RemoteImageAllowanceMiB
+	r.DockerLoop = true
+	return r
+}
+
 // Options maps the Spec onto SDK options.
 //
 // Deliberately never used: WithDetached (a Runner must die with the Pool),
@@ -66,15 +84,17 @@ func (s Spec) Options() []microsandbox.SandboxOption {
 		microsandbox.WithCPUs(s.CPUs),
 		microsandbox.WithMemory(s.MemoryMiB),
 		microsandbox.WithRootDisk(microsandbox.RootDisk.Managed(s.RootMiB)),
-		microsandbox.WithMounts(map[string]microsandbox.MountConfig{
+		microsandbox.WithEphemeral(s.Ephemeral),
+		microsandbox.WithMaxDuration(s.MaxDuration),
+		publicEgress(),
+	}
+	if !s.DockerLoop {
+		opts = append(opts, microsandbox.WithMounts(map[string]microsandbox.MountConfig{
 			"/var/lib/docker": microsandbox.Mount.Owned(microsandbox.OwnedVolumeOptions{
 				Kind:    microsandbox.VolumeKindDisk,
 				SizeMiB: s.DockerMiB,
 			}),
-		}),
-		microsandbox.WithEphemeral(s.Ephemeral),
-		microsandbox.WithMaxDuration(s.MaxDuration),
-		publicEgress(),
+		}))
 	}
 	for k, v := range s.Labels {
 		opts = append(opts, microsandbox.WithLabel(k, v))
