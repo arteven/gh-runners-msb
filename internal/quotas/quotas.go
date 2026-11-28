@@ -148,8 +148,8 @@ func check(q response, slots int, s spec.Sizes) (warnings []string, err error) {
 
 	if room, ok := headroom(q); ok && int64(slots) > room {
 		warnings = append(warnings, fmt.Sprintf(
-			"--slots %d fits the plan but only %d more %s can run now (%d already running in the account); some Slots will retry until capacity frees up",
-			slots, room, plural(room, "sandbox", "sandboxes"), q.running()))
+			"--slots %d fits the plan but only %d more %s can run now given the sandboxes already in the account; some Slots will retry until capacity frees up",
+			slots, room, plural(room, "sandbox", "sandboxes")))
 	}
 	return warnings, nil
 }
@@ -214,7 +214,7 @@ func planLine(q response) string {
 		}
 		return fmt.Sprint(*v)
 	}
-	line := fmt.Sprintf("remote plan: %d running / %s total", q.running(), count(q.MaxSandboxes))
+	line := fmt.Sprintf("remote plan: %s running / %s total", count(q.maxRunning()), count(q.MaxSandboxes))
 	if q.MaxVCPUs != nil {
 		line += fmt.Sprintf(", ≤%d vCPU", *q.MaxVCPUs)
 	}

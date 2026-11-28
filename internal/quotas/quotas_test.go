@@ -34,7 +34,7 @@ const freePlan = `{
   "compute_types": ["shared"]
 }`
 
-const freePlanLine = "remote plan: 0 running / 3 total, ≤2 vCPU, ≤1 GiB RAM, ≤32 GiB disk, 60 min uptime"
+const freePlanLine = "remote plan: 1 running / 3 total, ≤2 vCPU, ≤1 GiB RAM, ≤32 GiB disk, 60 min uptime"
 
 type hit struct{ method, path, auth string }
 
@@ -188,9 +188,25 @@ func TestHeadroomWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "--slots 2 fits the plan but only 1 more sandbox can run now (2 already running in the account); some Slots will retry until capacity frees up"
+	want := "--slots 2 fits the plan but only 1 more sandbox can run now given the sandboxes already in the account; some Slots will retry until capacity frees up"
 	if len(res.Warnings) != 1 || res.Warnings[0] != want {
 		t.Errorf("Warnings = %q, want [%q]", res.Warnings, want)
+	}
+}
+
+func TestHeadroomWarningWhenSandboxLimitIsUsedUp(t *testing.T) {
+	t.Parallel()
+	srv, _ := serve(t, 200, `{"max_sandboxes": 3, "max_concurrent_running": 3, "total_sandboxes": 3, "concurrent_ephemeral_running": 0, "concurrent_persistent_running": 0}`)
+	res, err := Preflight(t.Context(), remote(t, srv.URL), 1, sizes(1, 1024, 5120))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "--slots 1 fits the plan but only 0 more sandboxes can run now given the sandboxes already in the account; some Slots will retry until capacity frees up"
+	if len(res.Warnings) != 1 || res.Warnings[0] != want {
+		t.Errorf("Warnings = %q, want [%q]", res.Warnings, want)
+	}
+	if strings.Contains(res.Warnings[0], "already running") {
+		t.Errorf("warning blames running sandboxes: %q", res.Warnings[0])
 	}
 }
 
@@ -220,7 +236,7 @@ func TestNullLimitsAreUnlimited(t *testing.T) {
 	if len(res.Warnings) != 0 {
 		t.Errorf("Warnings = %q", res.Warnings)
 	}
-	if want := "remote plan: 0 running / unlimited total"; res.Plan != want {
+	if want := "remote plan: unlimited running / unlimited total"; res.Plan != want {
 		t.Errorf("Plan = %q, want %q", res.Plan, want)
 	}
 }
@@ -228,7 +244,7 @@ func TestNullLimitsAreUnlimited(t *testing.T) {
 func TestPlanLineShowsSubGiBSizes(t *testing.T) {
 	t.Parallel()
 	got := planLine(response{MaxMemoryMiB: ptr(1536), EphemeralRunning: 1, PersistentRunning: 1})
-	if want := "remote plan: 2 running / unlimited total, ≤1536 MiB RAM"; got != want {
+	if want := "remote plan: unlimited running / unlimited total, ≤1536 MiB RAM"; got != want {
 		t.Errorf("planLine = %q, want %q", got, want)
 	}
 }
