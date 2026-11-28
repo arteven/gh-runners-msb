@@ -22,6 +22,8 @@
 #     sha256sum -c SHA256SUMS
 #     gh release verify <tag>
 #
+#   Before the final tag, run the smoke checklist in docs/releasing.md.
+#
 # On pull requests that touch this file the whole pipeline runs as a dry run
 # (version v0.0.0-dryrun): everything except attestation and publishing.
 name: release
