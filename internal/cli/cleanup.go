@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -80,25 +78,9 @@ func runCleanup(cmd *cobra.Command, repoFlag, label string) error {
 // in-flight destroys finish, and exits at once on the second.
 func interruptible(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-sigs:
-			cancel()
-		case <-done:
-			return
-		}
-		select {
-		case <-sigs:
-			os.Exit(1)
-		case <-done:
-		}
-	}()
+	stop := onSignals(cancel, func() { os.Exit(1) })
 	return ctx, func() {
-		signal.Stop(sigs)
-		close(done)
+		stop()
 		cancel()
 	}
 }
