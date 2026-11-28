@@ -34,7 +34,9 @@ type Config struct {
 	GitHub   github.Port
 	// Backend is the resolved msb Backend, shown in the banner. Sandboxes must
 	// already be a context pinned to it.
-	Backend   msbprofile.Backend
+	Backend msbprofile.Backend
+	// Plan is the banner's remote plan line; empty on local.
+	Plan      string
 	Sandboxes *microsandbox.Sandboxes
 	Out, Err  io.Writer
 	// RetryDelay is the fixed wait after a failed iteration (default 5 s).
@@ -105,6 +107,9 @@ func Run(parent context.Context, cfg Config) error {
 	}
 	con.info("pool", "Maintaining %d slots for %s; label %s", cfg.Slots, cfg.Repo, cfg.Label)
 	con.info("pool", "backend: %s", cfg.Backend)
+	if cfg.Plan != "" {
+		con.info("pool", "%s", cfg.Plan)
+	}
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
