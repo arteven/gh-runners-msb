@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 )
@@ -27,11 +28,12 @@ var (
 )
 
 // Run starts dockerd and the JIT runner in sb and blocks until the script
-// exits. The JIT config is delivered through stdin only. Stdout and stderr of
+// exits. dockerLoopMiB > 0 makes the script loop-mount an ext4 file of that
+// size at /var/lib/docker first (remote Backend); 0 skips it. The JIT config is delivered through stdin only. Stdout and stderr of
 // the script go to out. It returns the script's exit code; err is set when the
 // exec itself failed or ctx ended.
-func Run(ctx context.Context, sb *microsandbox.Sandbox, jitConfig string, out io.Writer) (int, error) {
-	h, err := sb.ExecStream(ctx, "bash", []string{"-c", runnerScript},
+func Run(ctx context.Context, sb *microsandbox.Sandbox, jitConfig string, dockerLoopMiB uint32, out io.Writer) (int, error) {
+	h, err := sb.ExecStream(ctx, "bash", scriptArgs(runnerScript, dockerLoopMiB),
 		microsandbox.WithExecUser("runner"),
 		microsandbox.WithExecCwd("/home/runner"),
 		microsandbox.WithExecStdinPipe(),
@@ -60,8 +62,9 @@ func Run(ctx context.Context, sb *microsandbox.Sandbox, jitConfig string, out io
 // prints a "self-test: ok|FAIL <check>" line to out. It returns the script's
 // exit code (0 only if every check passed); err is set when the exec itself
 // failed or ctx ended. Unlike Run it takes no stdin and no runner env.
-func SelfTest(ctx context.Context, sb *microsandbox.Sandbox, out io.Writer) (int, error) {
-	h, err := sb.ExecStream(ctx, "bash", []string{"-c", selfTestScript},
+// dockerLoopMiB is as for Run.
+func SelfTest(ctx context.Context, sb *microsandbox.Sandbox, dockerLoopMiB uint32, out io.Writer) (int, error) {
+	h, err := sb.ExecStream(ctx, "bash", scriptArgs(selfTestScript, dockerLoopMiB),
 		microsandbox.WithExecUser("runner"),
 		microsandbox.WithExecCwd("/home/runner"),
 	)
@@ -70,6 +73,13 @@ func SelfTest(ctx context.Context, sb *microsandbox.Sandbox, out io.Writer) (int
 	}
 	defer h.Close()
 	return drain(ctx, h, out, out)
+}
+
+// scriptArgs is the bash argv for a script. The loop size is a positional
+// argument ($1): env would leak into run.sh and every job, and templating
+// would stop the script being a static embed. It is not a secret.
+func scriptArgs(script string, dockerLoopMiB uint32) []string {
+	return []string{"-c", script, "gh-runners-msb", strconv.FormatUint(uint64(dockerLoopMiB), 10)}
 }
 
 // CopyDiagnostics streams dockerd's log and the Runner's _diag directory out of
@@ -105,6 +115,7 @@ func CopyDiagnostics(ctx context.Context, sb *microsandbox.Sandbox, archive, err
 // done.
 func drain(ctx context.Context, h *microsandbox.ExecHandle, stdout, stderr io.Writer) (int, error) {
 	code := 0
+	exited := false
 	for {
 		ev, err := h.Recv(ctx)
 		if err != nil {
@@ -116,10 +127,14 @@ func drain(ctx context.Context, h *microsandbox.ExecHandle, stdout, stderr io.Wr
 		case microsandbox.ExecEventStderr:
 			stderr.Write(ev.Data)
 		case microsandbox.ExecEventExited:
-			code = ev.ExitCode
+			code, exited = ev.ExitCode, true
 		case microsandbox.ExecEventFailed:
 			return 0, errors.New("guest script failed to run")
 		case microsandbox.ExecEventDone:
+			// Done without Exited is how a VM killed under the exec can look.
+			if !exited {
+				return 0, errors.New("guest script ended without an exit status (sandbox stopped?)")
+			}
 			return code, nil
 		}
 	}
