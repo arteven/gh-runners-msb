@@ -74,7 +74,7 @@ func Run(parent context.Context, cfg Config) error {
 
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	p := &runner{cfg: cfg, con: con, spec: spec.Local(cfg.Sizes, cfg.Image, cfg.Identity.ID), cancel: cancel}
+	p := &runner{cfg: cfg, con: con, spec: newSpec(cfg), cancel: cancel}
 	// Prove a Runner can start before filling any Slot. A Ctrl-C during it is a
 	// clean stop, with no banner.
 	if ctx.Err() == nil {
@@ -101,11 +101,28 @@ func Run(parent context.Context, cfg Config) error {
 	return nil
 }
 
+// newSpec picks the sandbox spec for the Backend. The zero Kind is local.
+func newSpec(cfg Config) spec.Spec {
+	if cfg.Backend.Kind == msbprofile.Remote {
+		return spec.Remote(cfg.Sizes, cfg.Image, cfg.Identity.ID)
+	}
+	return spec.Local(cfg.Sizes, cfg.Image, cfg.Identity.ID)
+}
+
 type runner struct {
 	cfg    Config
 	con    *console
 	spec   spec.Spec
 	cancel context.CancelCauseFunc
+}
+
+// dockerLoopMiB is the size of the loop-mounted docker file the guest script
+// makes, or 0 when the Backend mounts a volume instead.
+func (p *runner) dockerLoopMiB() uint32 {
+	if p.spec.DockerLoop {
+		return p.spec.DockerMiB
+	}
+	return 0
 }
 
 // fatalError marks the cause of a Pool-wide stop, so Run can tell it from a
@@ -150,6 +167,7 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 	var runnerID int64
 	var code int
 	var runErr error
+	var stopped string // why the Backend ended the sandbox, when it did
 	logs := &tail{n: tailLines}
 	if ctx.Err() == nil {
 		var jit github.JITConfig
@@ -157,7 +175,13 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 		if runErr == nil {
 			runnerID = jit.RunnerID
 			p.con.info(who, "runner %s started", name)
-			code, runErr = guest.Run(ctx, sb, jit.Encoded, logs)
+			began := time.Now()
+			code, runErr = guest.Run(ctx, sb, jit.Encoded, p.dockerLoopMiB(), logs)
+			// Ask before destroy, which erases the evidence. Only for an
+			// abnormal end of the guest script, not for JIT or create errors.
+			if (runErr != nil || code != 0) && ctx.Err() == nil {
+				stopped = p.probeStop(sb, time.Since(began))
+			}
 		}
 	}
 
@@ -168,7 +192,7 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 
 	switch {
 	case runErr != nil:
-		return runErr
+		return withReason(runErr, stopped)
 	case ctx.Err() != nil:
 		return nil
 	case code == 0:
@@ -179,9 +203,18 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 		}
 		// An error, so the slot waits RetryDelay: a Runner that dies at once
 		// must not turn the Slot into a hot create loop.
-		return fmt.Errorf("runner exited with status %d", code)
+		return withReason(fmt.Errorf("runner exited with status %d", code), stopped)
 	}
 	return nil
+}
+
+// withReason appends the Backend's stop reason to err; one line per failed
+// Runner is what the Slot logs.
+func withReason(err error, reason string) error {
+	if reason == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, reason)
 }
 
 // selfTest runs the Self-test in one unregistered sandbox built exactly like a
@@ -207,7 +240,7 @@ func (p *runner) selfTest(ctx context.Context) error {
 	logs := &tail{n: tailLines}
 	runCtx, cancel := context.WithTimeout(ctx, selfTestTimeout)
 	defer cancel()
-	code, err := guest.SelfTest(runCtx, sb, logs)
+	code, err := guest.SelfTest(runCtx, sb, p.dockerLoopMiB(), logs)
 	if ctx.Err() != nil {
 		return nil
 	}

@@ -70,3 +70,31 @@ func TestSelfTestScriptChecks(t *testing.T) {
 		t.Error("self-test must not register or start a runner")
 	}
 }
+
+func TestPreludeLoopMountsDockerStorageBeforeDockerd(t *testing.T) {
+	mkfs := strings.Index(prelude, "mkfs.ext4")
+	mount := strings.Index(prelude, "mount -o loop")
+	dockerd := strings.Index(prelude, "sudo dockerd")
+	if mkfs < 0 || mount < 0 || dockerd < 0 {
+		t.Fatalf("prelude lacks mkfs.ext4 (%d), mount -o loop (%d) or dockerd (%d)", mkfs, mount, dockerd)
+	}
+	if mkfs > mount || mount > dockerd {
+		t.Error("prelude must mkfs, then loop-mount, then start dockerd")
+	}
+	for _, want := range []string{`"${1:-0}"`, "truncate -s", "mkfs.ext4 -q -F", "/var/lib/docker.ext4", "could not loop-mount"} {
+		if !strings.Contains(prelude, want) {
+			t.Errorf("prelude lacks %q", want)
+		}
+	}
+}
+
+func TestScriptArgsPassTheLoopSizeAsAPositionalArgument(t *testing.T) {
+	got := scriptArgs("body", 2048)
+	want := []string{"-c", "body", "gh-runners-msb", "2048"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got := scriptArgs("body", 0); got[3] != "0" {
+		t.Errorf("local size = %q, want 0", got[3])
+	}
+}
