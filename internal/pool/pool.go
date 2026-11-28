@@ -36,6 +36,8 @@ type Config struct {
 	Backend   msbprofile.Backend
 	Sandboxes *microsandbox.Sandboxes
 	Out, Err  io.Writer
+	// StateDir holds the per-Pool lock file (identity.StateDir()).
+	StateDir string
 	// RetryDelay is the fixed wait after a failed iteration (default 5 s).
 	RetryDelay time.Duration
 
@@ -72,9 +74,30 @@ func Run(parent context.Context, cfg Config) error {
 	}
 	con := &console{out: cfg.Out, err: cfg.Err, now: now}
 
+	// Before anything that can destroy a sandbox: one Pool per Pool ID.
+	lock, err := acquireLock(cfg)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	p := &runner{cfg: cfg, con: con, spec: spec.Local(cfg.Sizes, cfg.Image, cfg.Identity.ID), cancel: cancel}
+	// Startup Cleanup: remove a crashed Pool's leftovers. A Ctrl-C during it is a
+	// clean stop once in-flight destroys finish.
+	if ctx.Err() == nil {
+		sbs, regs, err := p.cleanup(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if sbs > 0 || regs > 0 {
+			con.info("pool", "removed %d leftover sandboxes and %d registrations", sbs, regs)
+		}
+	}
 	// Prove a Runner can start before filling any Slot. A Ctrl-C during it is a
 	// clean stop, with no banner.
 	if ctx.Err() == nil {
@@ -225,12 +248,21 @@ func (p *runner) selfTest(ctx context.Context) error {
 }
 
 func (p *runner) destroy(who string, sb *microsandbox.Sandbox) {
-	ctx, cancel := context.WithTimeout(context.Background(), destroyTimeout)
-	defer cancel()
-	if err := sb.Destroy(ctx); err != nil && !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
+	if err := p.destroyOne(sb); err != nil {
 		p.con.warn(who, "destroy %s: %v", sb.Name(), err)
 	}
-	sb.Close()
+}
+
+// destroyOne destroys and closes sb on a non-cancellable, bounded context, so a
+// signal never aborts it. A sandbox that is already gone counts as destroyed.
+func (p *runner) destroyOne(sb *microsandbox.Sandbox) error {
+	ctx, cancel := context.WithTimeout(context.Background(), destroyTimeout)
+	defer cancel()
+	defer sb.Close()
+	if err := sb.Destroy(ctx); err != nil && !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
+		return err
+	}
+	return nil
 }
 
 func (p *runner) deregister(who string, id int64) {
