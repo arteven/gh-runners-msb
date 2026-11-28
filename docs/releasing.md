@@ -28,7 +28,7 @@ jobs:
       - run: sleep ${{ inputs.sleep }}
 ```
 
-1. **Install and version.** `gh extension install arteven/gh-runners-msb --pin vX.Y.Z-rc.N` (or `gh extension upgrade runners-msb` when already installed). `gh runners-msb --version` shows the tag, the msb SDK version and `Image contract 1`.
+1. **Install and version.** `gh extension remove runners-msb` if it is already installed (`gh extension upgrade` skips prereleases and pinned extensions), then `gh extension install arteven/gh-runners-msb --pin vX.Y.Z-rc.N`. `gh runners-msb --version` shows the tag, the msb SDK version and `Image contract 1`.
 2. **One Slot.** `gh runners-msb up -R OWNER/PRIVATE-REPO --slots 1`.
    - Expect `self-test passed` and the banner (`Maintaining 1 slots for …`, then the Backend line).
    - One idle `msb-gh-…` Runner shows in Settings → Runners.
@@ -37,7 +37,7 @@ jobs:
    - Expect `draining: 1 jobs running; Ctrl-C again to cancel them`.
    - The job finishes **green, not cancelled**. The Pool then exits 0 (`echo $?`), and both Settings → Runners and `msb ls` are empty.
    - **The first run of this step answers the open risk in #23:** whether deleting a busy JIT runner returns 422. If the job is cancelled or lost, the Drain is broken: open a bug and do not ship. Record the first result on #23.
-5. **`cleanup`.** Start the Pool again and wait for the idle Runner. Run `kill -9 <pid>` to leave leftovers (deterministic, unlike racing a third Ctrl-C). Then:
+5. **`cleanup`.** Start the Pool again and wait for the idle Runner. Run `pkill -9 -x gh-runners-msb` to leave leftovers (kill the extension process itself, not the `gh` wrapper: the child would survive and keep holding the Pool lock, and `cleanup` would refuse) (deterministic, unlike racing a third Ctrl-C). Then:
    ```
    gh runners-msb cleanup -R OWNER/PRIVATE-REPO
    ```
