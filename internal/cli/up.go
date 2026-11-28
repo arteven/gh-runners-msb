@@ -1,14 +1,13 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/spf13/cobra"
@@ -135,7 +134,22 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	// Three stop levels. The first signal drains: ctx ends, which also stops the
+	// preflight. The second cancels running jobs (kill). The third exits at once.
+	errOut := cmd.ErrOrStderr()
+	kill, cancelKill := context.WithCancel(cmd.Context())
+	defer cancelKill()
+	ctx, drain := context.WithCancel(kill)
+	defer drain()
+	stop := onSignals(drain,
+		func() {
+			pool.Warnf(errOut, "cancelling running jobs; Ctrl-C again to exit now")
+			cancelKill()
+		},
+		func() {
+			pool.Warnf(errOut, "exiting now; leftovers are removed at the next start")
+			os.Exit(1)
+		})
 	defer stop()
 
 	// Remote only: refuse settings the plan can never run, before anything else
@@ -143,6 +157,9 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 	// hide them.
 	plan, err := quotas.Preflight(ctx, t.backend, o.slots, o.sizes)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil // a signal during preflight is a clean stop
+		}
 		return err
 	}
 	for _, w := range plan.Warnings {
@@ -155,6 +172,9 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		rule = publicAllow
 	}
 	if err := checkGitHub(ctx, gh, displayRepo(t.repo), rule); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 	stateDir, err := identity.StateDir()
@@ -163,7 +183,7 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 	}
 
 	image, refresh := imageConfig(o.image)
-	return pool.Run(ctx, pool.Config{
+	return poolStopped(pool.Run(kill, pool.Config{
 		Slots:        o.slots,
 		Image:        image,
 		RefreshImage: refresh,
@@ -178,8 +198,19 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		LogDir:       logDir,
 		StateDir:     stateDir,
 		Out:          cmd.OutOrStdout(),
-		Err:          cmd.ErrOrStderr(),
-	})
+		Err:          errOut,
+		Drain:        ctx.Done(),
+	}))
+}
+
+// poolStopped marks an error from pool.Run as the reason the Pool stopped. A
+// clean stop (nil) stays nil. Flag and preflight errors are not Pool stops and
+// are never wrapped.
+func poolStopped(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("Pool stopped: %w", err)
 }
 
 // target is what `up` and `cleanup` both resolve before touching GitHub or

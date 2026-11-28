@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,5 +119,16 @@ func TestImageConfig(t *testing.T) {
 				t.Errorf("imageConfig(%q) = (%q, %v), want (%q, %v)", tt.flag, image, refresh, tt.wantImage, tt.wantRefresh)
 			}
 		})
+	}
+}
+
+func TestPoolStopped(t *testing.T) {
+	if err := poolStopped(nil); err != nil {
+		t.Errorf("poolStopped(nil) = %v, want nil", err)
+	}
+	cause := errors.New("self-test failed")
+	err := poolStopped(cause)
+	if err == nil || err.Error() != "Pool stopped: self-test failed" || !errors.Is(err, cause) {
+		t.Errorf("poolStopped(err) = %v, want a wrapped %q", err, "Pool stopped: self-test failed")
 	}
 }

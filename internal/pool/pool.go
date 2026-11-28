@@ -49,6 +49,10 @@ type Config struct {
 	// LogDir is where each Runner's directory goes. Required: Run creates it
 	// 0700 when missing and uses it as-is otherwise.
 	LogDir string
+	// Drain starts a Drain when closed: no refills, idle Runners are removed,
+	// and Run waits for busy ones. A nil channel never drains. Cancelling Run's
+	// context instead is the kill: running jobs are cancelled too.
+	Drain <-chan struct{}
 
 	// Tests only.
 	now            func() time.Time
@@ -71,8 +75,12 @@ const (
 )
 
 // Run fills all Slots together and refills each as its Runner exits. It
-// returns nil once ctx is cancelled and every Slot has cleaned up, or the
+// returns nil once the Pool has stopped and every Slot has cleaned up, or the
 // fatal error that stopped the Pool (see runner.fatal).
+//
+// There are two stop levels. Closing cfg.Drain is a Drain: nothing refills,
+// idle Runners are removed, and a Runner running a job is waited for. Cancelling
+// parent kills: running jobs are cancelled and every Runner is cleaned up.
 func Run(parent context.Context, cfg Config) error {
 	if cfg.Slots < 1 {
 		return errors.New("pool needs at least one slot")
@@ -110,9 +118,31 @@ func Run(parent context.Context, cfg Config) error {
 	}
 	defer lock.Release()
 
-	ctx, cancel := context.WithCancel(parent)
+	// kill ends running jobs; ctx, derived from it, only stops refilling (the
+	// Drain level). Everything that means "stop refilling" uses ctx.
+	kill, cancel := context.WithCancel(parent)
+	ctx, stopDrain := context.WithCancel(kill)
+	defer stopDrain()
+	p := &runner{cfg: cfg, con: con, spec: newSpec(cfg), cancel: cancel, stopDrain: stopDrain, logs: logs}
+	// Started before startup Cleanup so a Drain during it is seen. Its Wait is
+	// deferred before cancel, so cancel runs first (LIFO) and unblocks it: it
+	// cannot print after Run returned.
+	var coord sync.WaitGroup
+	defer coord.Wait()
 	defer cancel()
-	p := &runner{cfg: cfg, con: con, spec: newSpec(cfg), cancel: cancel, logs: logs}
+	select {
+	case <-cfg.Drain:
+		// Already closed: drain before any startup step, not racing a goroutine.
+		p.drain()
+	default:
+		coord.Go(func() {
+			select {
+			case <-cfg.Drain:
+				p.drain()
+			case <-kill.Done():
+			}
+		})
+	}
 	p.prune()
 	// Startup Cleanup: remove a crashed Pool's leftovers. A Ctrl-C during it is a
 	// clean stop once in-flight destroys finish.
@@ -159,7 +189,7 @@ func Run(parent context.Context, cfg Config) error {
 		}
 	})
 	for slot := 1; slot <= cfg.Slots; slot++ {
-		wg.Go(func() { p.slot(ctx, slot) })
+		wg.Go(func() { p.slot(kill, ctx, slot) })
 	}
 	wg.Wait()
 	// A fatal stop returns at once: a hung create must not block exit 1. Startup
@@ -185,8 +215,13 @@ type runner struct {
 	cfg    Config
 	con    *console
 	spec   spec.Spec
-	cancel context.CancelFunc
-	logs   *runlog.Root
+	cancel context.CancelFunc // kill
+	// stopDrain ends the context that keeps Slots filling.
+	stopDrain context.CancelFunc
+	logs      *runlog.Root
+
+	// reg is the Runners a Drain sweeps.
+	reg registry
 
 	// bg tracks abandoned creates and their destroys, so a stop can wait for them.
 	bg sync.WaitGroup
@@ -281,12 +316,13 @@ func (p *runner) fatalErr() error {
 	return p.stopErr
 }
 
-func (p *runner) slot(ctx context.Context, n int) {
+// slot keeps one Slot filled until ctx (the Drain level) ends.
+func (p *runner) slot(kill, ctx context.Context, n int) {
 	who := fmt.Sprintf("slot %d", n)
 	var b backoff
 	for ctx.Err() == nil {
 		start := time.Now()
-		res := p.iterate(ctx, n, who)
+		res := p.iterate(kill, ctx, n, who)
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -328,8 +364,9 @@ func (p *runner) reportFailure(who string, res attempt, delay time.Duration, fir
 }
 
 // iterate is one Runner's life: create, register, run, copy out diagnostics,
-// destroy, deregister.
-func (p *runner) iterate(ctx context.Context, n int, who string) attempt {
+// destroy, deregister. ctx ends on a Drain and abandons the create and skips
+// the JIT; kill ends the running job.
+func (p *runner) iterate(kill, ctx context.Context, n int, who string) attempt {
 	name := p.cfg.Identity.RunnerName(n)
 
 	// Opened before Create, so a create error is recorded too. If it cannot be
@@ -373,18 +410,32 @@ func (p *runner) iterate(ctx context.Context, n int, who string) attempt {
 	var code int
 	var runErr error
 	var stopped string // why the Backend ended the sandbox, when it did
+	// runCtx ends the job: on a kill, or when the Drain sweep finds this Runner
+	// idle. It stays valid after guest.Run so the checks below can read it.
+	runCtx, cancelRun := context.WithCancel(kill)
+	defer cancelRun()
+	deleted := false // the Drain sweep already deregistered this Runner
+	ran := false     // the guest script was started
 	if ctx.Err() == nil {
 		var jit github.JITConfig
-		jit, runErr = p.cfg.GitHub.GenerateJITConfig(ctx, name, []string{"self-hosted", p.cfg.Label})
+		// On kill, not ctx: a JIT aborted mid-flight would lose the runner ID
+		// that has to be deleted.
+		jit, runErr = p.cfg.GitHub.GenerateJITConfig(kill, name, []string{"self-hosted", p.cfg.Label})
 		if runErr == nil {
 			runnerID = jit.RunnerID
-			l.info("runner %s started", name)
-			began := time.Now()
-			code, runErr = guest.Run(ctx, sb, jit.Encoded, p.dockerLoopMiB(), l.host)
-			// Ask before destroy, which erases the evidence. Only for an
-			// abnormal end of the guest script, not for JIT or create errors.
-			if (runErr != nil || code != 0) && ctx.Err() == nil {
-				stopped = p.probeStop(sb, time.Since(began))
+			// A Drain that began meanwhile skips the run: the Runner never
+			// started, so the normal cleanup below removes it.
+			if p.track(n, runnerID, cancelRun) {
+				ran = true
+				l.info("runner %s started", name)
+				began := time.Now()
+				code, runErr = guest.Run(runCtx, sb, jit.Encoded, p.dockerLoopMiB(), l.host)
+				deleted = p.untrack(n)
+				// Ask before destroy, which erases the evidence. Only for an
+				// abnormal end of the guest script, not for JIT or create errors.
+				if (runErr != nil || code != 0) && runCtx.Err() == nil {
+					stopped = p.probeStop(sb, time.Since(began))
+				}
 			}
 		}
 	}
@@ -397,15 +448,23 @@ func (p *runner) iterate(ctx context.Context, n int, who string) attempt {
 	// contexts so Ctrl-C leaks nothing.
 	p.copyDiagnostics(l, rd, sb)
 	p.destroy(l, sb)
-	p.deregister(l, runnerID)
+	if !deleted {
+		p.deregister(l, runnerID)
+	}
 
 	switch {
 	case runErr != nil:
 		return fail(withReason(runErr, stopped))
-	case ctx.Err() != nil:
+	case runCtx.Err() != nil, !ran && ctx.Err() != nil:
+		// A kill, an idle Runner the Drain removed, or a Runner a Drain
+		// stopped before it started.
 		return attempt{}
 	case code == 0:
-		l.info("runner finished; replacing VM")
+		if ctx.Err() != nil {
+			l.info("runner finished")
+		} else {
+			l.info("runner finished; replacing VM")
+		}
 		return attempt{}
 	default:
 		// An error, so the Slot backs off: a Runner that dies at once must not
