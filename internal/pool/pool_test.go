@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arteven/gh-runners-msb/internal/github"
 	"github.com/arteven/gh-runners-msb/internal/github/githubtest"
 	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/arteven/gh-runners-msb/internal/msbprofile"
@@ -182,5 +183,70 @@ func TestRunNeedsStateDir(t *testing.T) {
 	err := Run(t.Context(), Config{Slots: 1, LogDir: t.TempDir(), Identity: identity.NewPool("i", "r", "l")})
 	if err == nil || !strings.Contains(err.Error(), "state directory") {
 		t.Errorf("Run = %v", err)
+	}
+}
+
+// drainFixture is a runner with two tracked Runners: idle (id 1) and busy (id 2).
+func drainFixture(t *testing.T, gh github.Port) (p *runner, out, errOut *bytes.Buffer, idleCancelled, busyCancelled *bool) {
+	t.Helper()
+	out, errOut = &bytes.Buffer{}, &bytes.Buffer{}
+	idleCancelled, busyCancelled = new(bool), new(bool)
+	p = &runner{
+		cfg:       Config{GitHub: gh},
+		con:       &console{out: out, err: errOut, now: time.Now},
+		stopDrain: func() {},
+	}
+	if !p.track(1, 1, func() { *idleCancelled = true }) || !p.track(2, 2, func() { *busyCancelled = true }) {
+		t.Fatal("track refused before any Drain")
+	}
+	return p, out, errOut, idleCancelled, busyCancelled
+}
+
+func TestDrainRemovesIdleRunnersAndLeavesBusyOnes(t *testing.T) {
+	fake := &githubtest.Fake{}
+	fake.SetBusy(2, true)
+	p, out, _, idleCancelled, busyCancelled := drainFixture(t, fake)
+
+	p.drain()
+
+	if !*idleCancelled || *busyCancelled {
+		t.Errorf("cancelled idle=%v busy=%v, want true/false", *idleCancelled, *busyCancelled)
+	}
+	if got := fake.Deleted(); len(got) != 1 || got[0] != 1 {
+		t.Errorf("Deleted = %v, want [1]", got)
+	}
+	if !p.untrack(1) {
+		t.Error("untrack(idle) = false: the sweep deleted it, so the Slot must skip deregister")
+	}
+	if p.untrack(2) {
+		t.Error("untrack(busy) = true: the Slot must deregister it itself")
+	}
+	if want := "draining: 1 jobs running; Ctrl-C again to cancel them"; !strings.Contains(out.String(), want) {
+		t.Errorf("stdout lacks %q:\n%s", want, out.String())
+	}
+	if p.track(3, 3, func() {}) {
+		t.Error("track after a Drain = true, want false")
+	}
+}
+
+// A DELETE that fails for another reason does not prove the Runner idle, so it
+// is waited for like a busy one, with a warning.
+func TestDrainTreatsOtherDeleteErrorsAsBusy(t *testing.T) {
+	fake := &githubtest.Fake{}
+	p, out, errOut, idleCancelled, _ := drainFixture(t, flakyGitHub{Fake: fake, deleteErr: errors.New("502 bad gateway")})
+
+	p.drain()
+
+	if *idleCancelled {
+		t.Error("a Runner whose DELETE failed was cancelled")
+	}
+	if p.untrack(1) {
+		t.Error("untrack = true although nothing was deleted")
+	}
+	if !strings.Contains(out.String(), "draining: 2 jobs running") {
+		t.Errorf("stdout lacks the count of 2:\n%s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "502 bad gateway") || !strings.Contains(errOut.String(), "Ctrl-C") {
+		t.Errorf("stderr lacks the warning:\n%s", errOut.String())
 	}
 }
