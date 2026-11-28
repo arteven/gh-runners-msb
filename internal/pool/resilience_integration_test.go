@@ -53,9 +53,20 @@ func removeLabelled(t *testing.T, sandboxes *microsandbox.Sandboxes, id string) 
 		return
 	}
 	for _, sb := range page.Sandboxes {
-		if err := sandboxes.Remove(ctx, sb.Name()); err != nil && !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
+		// Destroy, not Remove: Remove refuses a running sandbox, and a failed
+		// removal leaves one running on purpose.
+		h, err := sandboxes.Get(ctx, sb.Name())
+		if microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
+			continue
+		}
+		if err != nil {
+			t.Errorf("cleanup %s: %v", sb.Name(), err)
+			continue
+		}
+		if err := h.Destroy(ctx); err != nil && !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
 			t.Errorf("cleanup %s: %v", sb.Name(), err)
 		}
+		h.Close()
 	}
 }
 
@@ -121,12 +132,13 @@ func TestSettleDestroysOnlyASandboxWithThePoolsLabel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sb.Close()
+		// Keep the handle open: the sandboxes are ephemeral, so closing it would
+		// end them and remove their rows before settle looks (see seedLeftover).
+		t.Cleanup(func() {
+			sb.Destroy(context.Background())
+			sb.Close()
+		})
 	}
-	t.Cleanup(func() {
-		removeLabelled(t, sandboxes, id.ID)
-		removeLabelled(t, sandboxes, other.ID)
-	})
 
 	for _, name := range []string{mine, theirs} {
 		if err := pool.Settle(cfg, name, nil, errors.New("create failed")); err != nil {
