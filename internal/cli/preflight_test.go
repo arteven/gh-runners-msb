@@ -13,20 +13,22 @@ import (
 
 func TestCheckGitHub(t *testing.T) {
 	for name, tc := range map[string]struct {
-		fake        *githubtest.Fake
-		allowPublic bool
-		want        string // substrings the error must contain; empty means no error
+		fake   *githubtest.Fake
+		public publicRule
+		want   string // substrings the error must contain; empty means no error
 	}{
 		"private admin":           {fake: &githubtest.Fake{}},
 		"not admin":               {fake: &githubtest.Fake{NotAdmin: true}, want: "admin of o/r"},
-		"not admin, public, flag": {fake: &githubtest.Fake{NotAdmin: true, Public: true}, allowPublic: true, want: "admin of o/r"},
+		"not admin, public, flag": {fake: &githubtest.Fake{NotAdmin: true, Public: true}, public: publicAllow, want: "admin of o/r"},
 		"public without the flag": {fake: &githubtest.Fake{Public: true}, want: "--allow-public-repo"},
-		"public with the flag":    {fake: &githubtest.Fake{Public: true}, allowPublic: true},
+		"public with the flag":    {fake: &githubtest.Fake{Public: true}, public: publicAllow},
+		"public, skipped":         {fake: &githubtest.Fake{Public: true}, public: publicSkip},
+		"not admin, public, skip": {fake: &githubtest.Fake{NotAdmin: true, Public: true}, public: publicSkip, want: "admin of o/r"},
 		"no token":                {fake: &githubtest.Fake{RepoInfoErr: fmt.Errorf("x: %w", github.ErrNoToken)}, want: "gh auth login"},
 		"other API error":         {fake: &githubtest.Fake{RepoInfoErr: fmt.Errorf("boom")}, want: "boom"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := checkGitHub(t.Context(), tc.fake, "o/r", tc.allowPublic)
+			err := checkGitHub(t.Context(), tc.fake, "o/r", tc.public)
 			if tc.want == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -41,14 +43,14 @@ func TestCheckGitHub(t *testing.T) {
 }
 
 func TestCheckGitHubPublicMessageLinksGuidance(t *testing.T) {
-	err := checkGitHub(t.Context(), &githubtest.Fake{Public: true}, "o/r", false)
+	err := checkGitHub(t.Context(), &githubtest.Fake{Public: true}, "o/r", publicRefuse)
 	if err == nil || !strings.Contains(err.Error(), "docs.github.com") {
 		t.Errorf("err = %v", err)
 	}
 }
 
 func TestCheckGitHubAdminIsCheckedBeforePublic(t *testing.T) {
-	err := checkGitHub(t.Context(), &githubtest.Fake{NotAdmin: true, Public: true}, "o/r", false)
+	err := checkGitHub(t.Context(), &githubtest.Fake{NotAdmin: true, Public: true}, "o/r", publicRefuse)
 	if err == nil || strings.Contains(err.Error(), "--allow-public-repo") {
 		t.Errorf("err = %v; the flag can't fix a missing admin right", err)
 	}

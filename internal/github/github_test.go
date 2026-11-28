@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -172,5 +174,82 @@ func TestNoTokenFailsWithoutRequest(t *testing.T) {
 	}
 	if n := len(reqs()); n != 0 {
 		t.Errorf("%d requests sent without a token", n)
+	}
+}
+
+func TestListRunnersPaginates(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	page := func(from, n int) string {
+		var rs []string
+		for i := from; i < from+n; i++ {
+			rs = append(rs, `{"id":`+strconv.Itoa(i)+`,"name":"r`+strconv.Itoa(i)+`"}`)
+		}
+		return `{"total_count":120,"runners":[` + strings.Join(rs, ",") + `]}`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") == "1" {
+			io.WriteString(w, page(1, 100))
+		} else {
+			io.WriteString(w, page(101, 20))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	a := newAdapter(repository.Repository{Host: "github.com", Owner: "o", Name: "r"}, func(string) string { return "t" }, rewrite{u})
+	got, err := a.ListRunners(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 120 || got[0] != (Runner{ID: 1, Name: "r1"}) || got[119] != (Runner{ID: 120, Name: "r120"}) {
+		t.Fatalf("got %d runners, first %+v last %+v", len(got), got[0], got[len(got)-1])
+	}
+	want := []string{
+		"GET /repos/o/r/actions/runners?per_page=100&page=1",
+		"GET /repos/o/r/actions/runners?per_page=100&page=2",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(queries, want) {
+		t.Errorf("requests = %q, want %q", queries, want)
+	}
+}
+
+func TestListRunnersStopsAtTotalCount(t *testing.T) {
+	// Exactly one full page and total_count == 100: no second request.
+	var n int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		var rs []string
+		for i := 1; i <= 100; i++ {
+			rs = append(rs, `{"id":`+strconv.Itoa(i)+`,"name":"x"}`)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"total_count":100,"runners":[`+strings.Join(rs, ",")+`]}`)
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	a := newAdapter(repository.Repository{Host: "github.com", Owner: "o", Name: "r"}, func(string) string { return "t" }, rewrite{u})
+	got, err := a.ListRunners(t.Context())
+	if err != nil || len(got) != 100 || n != 1 {
+		t.Fatalf("got %d runners, %d requests, err %v", len(got), n, err)
+	}
+}
+
+func TestListRunnersErrors(t *testing.T) {
+	a, _ := setup(t, 500, `{"message":"x"}`, "t")
+	if _, err := a.ListRunners(t.Context()); err == nil {
+		t.Error("want error on 500")
+	}
+	a, reqs := setup(t, 200, `{}`, "")
+	if _, err := a.ListRunners(t.Context()); !errors.Is(err, ErrNoToken) {
+		t.Errorf("err = %v, want ErrNoToken", err)
+	}
+	if len(reqs()) != 0 {
+		t.Error("request sent without a token")
 	}
 }
