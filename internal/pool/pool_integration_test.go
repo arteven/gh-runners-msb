@@ -250,6 +250,13 @@ func TestOneSlotFullLifecycle(t *testing.T) {
 	// registers and is found on the pinned local context only if every SDK call
 	// goes through that context; an unpinned call would chase the dead URL.
 	flipped := `{"version":1,"active_profile":"dead","profiles":{"dead":{"kind":"remote","url":"http://127.0.0.1:1","api_key_ref":"inline:x"}}}`
+	// The config is shared by every test in the process: put it back so later
+	// tests still resolve the local Backend.
+	t.Cleanup(func() {
+		if err := os.WriteFile(msbConfigPath, []byte(`{"version":1}`), 0o644); err != nil {
+			t.Errorf("restoring msb config: %v", err)
+		}
+	})
 	if err := os.WriteFile(msbConfigPath, []byte(flipped), 0o644); err != nil {
 		t.Fatal(err)
 	}
