@@ -175,7 +175,7 @@ func TestOneSlotFullLifecycle(t *testing.T) {
 			// the Self-test used `always`.
 			RefreshImage: true,
 			GitHub:       gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-			RetryDelay: time.Second, StateDir: t.TempDir(),
+			StateDir: t.TempDir(),
 		})
 	}()
 	stopped := false
@@ -343,7 +343,7 @@ func TestSelfTestFailureStopsThePool(t *testing.T) {
 		LogDir: logRoot,
 		Slots:  1, Label: "msb-docker", Repo: "o/bad", Identity: id, Image: testBadImage,
 		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-		RetryDelay: time.Second, StateDir: t.TempDir(),
+		StateDir: t.TempDir(),
 	})
 	if err == nil || !strings.Contains(err.Error(), "self-test failed") {
 		t.Fatalf("Run = %v, want a self-test failure", err)
@@ -482,7 +482,7 @@ func TestStartupCleanupAndLock(t *testing.T) {
 	cfg := pool.Config{
 		Slots: 1, Label: "msb-docker", Repo: "o/startup", Identity: id, Image: testImage,
 		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-		RetryDelay: time.Second, StateDir: stateDir, LogDir: t.TempDir(),
+		StateDir: stateDir, LogDir: t.TempDir(),
 	}
 	done := make(chan error, 1)
 	go func() { done <- pool.Run(ctx, cfg) }()
@@ -584,7 +584,6 @@ func TestRefreshWithoutCachedImageFailsStartup(t *testing.T) {
 		LogDir: filepath.Join(t.TempDir(), "logs"), StateDir: t.TempDir(),
 		Slots: 1, Label: "msb-docker", Repo: "o/absent", Identity: id, Image: absent, RefreshImage: true,
 		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-		RetryDelay: time.Second,
 	})
 	if err == nil || !strings.Contains(err.Error(), "not in the local image cache") {
 		t.Fatalf("Run = %v, want a 'not in the local image cache' error", err)

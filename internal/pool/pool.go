@@ -46,17 +46,18 @@ type Config struct {
 	Out, Err  io.Writer
 	// StateDir holds the per-Pool lock file (identity.StateDir()).
 	StateDir string
-	// RetryDelay is the fixed wait after a failed iteration (default 5 s).
-	RetryDelay time.Duration
 	// LogDir is where each Runner's directory goes. Required: Run creates it
 	// 0700 when missing and uses it as-is otherwise.
 	LogDir string
 
-	now func() time.Time // tests only
+	// Tests only.
+	now            func() time.Time
+	createWait     time.Duration // default defaultCreateWait
+	destroyTimeout time.Duration // default defaultDestroyTimeout
 }
 
 const (
-	destroyTimeout = 60 * time.Second
+	defaultDestroyTimeout = 60 * time.Second
 	// copyTimeout bounds the diagnostics copy-out. It is best effort.
 	copyTimeout = 20 * time.Second
 	// logMaxAge and pruneEvery set retention: this Pool's directories older
@@ -76,8 +77,11 @@ func Run(parent context.Context, cfg Config) error {
 	if cfg.Slots < 1 {
 		return errors.New("pool needs at least one slot")
 	}
-	if cfg.RetryDelay == 0 {
-		cfg.RetryDelay = 5 * time.Second
+	if cfg.createWait == 0 {
+		cfg.createWait = defaultCreateWait
+	}
+	if cfg.destroyTimeout == 0 {
+		cfg.destroyTimeout = defaultDestroyTimeout
 	}
 	if cfg.LogDir == "" {
 		return errors.New("pool needs a log directory")
@@ -106,8 +110,8 @@ func Run(parent context.Context, cfg Config) error {
 	}
 	defer lock.Release()
 
-	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
 	p := &runner{cfg: cfg, con: con, spec: newSpec(cfg), cancel: cancel, logs: logs}
 	p.prune()
 	// Startup Cleanup: remove a crashed Pool's leftovers. A Ctrl-C during it is a
@@ -130,8 +134,9 @@ func Run(parent context.Context, cfg Config) error {
 		if err := p.startSelfTest(ctx); err != nil {
 			return err
 		}
+		// A Ctrl-C is a clean stop, but a failed removal in the Self-test is not.
 		if ctx.Err() != nil {
-			return nil
+			return p.fatalErr()
 		}
 	}
 	con.info("pool", "Maintaining %d slots for %s; label %s", cfg.Slots, cfg.Repo, cfg.Label)
@@ -157,12 +162,15 @@ func Run(parent context.Context, cfg Config) error {
 		wg.Go(func() { p.slot(ctx, slot) })
 	}
 	wg.Wait()
-	// A parent cancellation (Ctrl-C) is a clean stop; only our own fatal is an error.
-	var f *fatalError
-	if errors.As(context.Cause(ctx), &f) {
-		return f.err
+	// A fatal stop returns at once: a hung create must not block exit 1. Startup
+	// Cleanup removes what is left.
+	if err := p.fatalErr(); err != nil {
+		return err
 	}
-	return nil
+	// Any other stop waits for abandoned creates to be destroyed.
+	p.bg.Wait()
+	// A parent cancellation (Ctrl-C) is a clean stop; only our own fatal is an error.
+	return p.fatalErr()
 }
 
 // newSpec picks the sandbox spec for the Backend. The zero Kind is local.
@@ -177,8 +185,14 @@ type runner struct {
 	cfg    Config
 	con    *console
 	spec   spec.Spec
-	cancel context.CancelCauseFunc
+	cancel context.CancelFunc
 	logs   *runlog.Root
+
+	// bg tracks abandoned creates and their destroys, so a stop can wait for them.
+	bg sync.WaitGroup
+
+	fatalMu sync.Mutex
+	stopErr error
 }
 
 // prune applies retention to this Pool's log directories. Failures are only
@@ -247,47 +261,104 @@ func (p *runner) dockerLoopMiB() uint32 {
 	return 0
 }
 
-// fatalError marks the cause of a Pool-wide stop, so Run can tell it from a
-// parent cancellation.
-type fatalError struct{ err error }
-
-func (e *fatalError) Error() string { return e.err.Error() }
-func (e *fatalError) Unwrap() error { return e.err }
-
 // fatal stops every Slot, and Run returns err once they have cleaned up. The
-// first call wins.
-func (p *runner) fatal(err error) { p.cancel(&fatalError{err}) }
+// first call wins. The error is kept here rather than as the context's cause: a
+// parent cancellation that came first would otherwise hide a removal that
+// failed during the stop.
+func (p *runner) fatal(err error) {
+	p.fatalMu.Lock()
+	if p.stopErr == nil {
+		p.stopErr = err
+	}
+	p.fatalMu.Unlock()
+	p.cancel()
+}
+
+// fatalErr is the error that stopped the Pool, or nil if it was not fatal.
+func (p *runner) fatalErr() error {
+	p.fatalMu.Lock()
+	defer p.fatalMu.Unlock()
+	return p.stopErr
+}
 
 func (p *runner) slot(ctx context.Context, n int) {
 	who := fmt.Sprintf("slot %d", n)
+	var b backoff
 	for ctx.Err() == nil {
-		if err := p.iterate(ctx, n, who); err != nil && ctx.Err() == nil {
-			p.con.warn(who, "%v; retrying in %s", err, p.cfg.RetryDelay)
+		start := time.Now()
+		res := p.iterate(ctx, n, who)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case res.err == nil:
+			b.success()
+		default:
+			delay, first := b.failure(time.Since(start))
+			p.reportFailure(who, res, delay, first)
 			select {
 			case <-ctx.Done():
-			case <-time.After(p.cfg.RetryDelay):
+			case <-time.After(delay):
 			}
+		}
+	}
+}
+
+// attempt is how one iteration ended. err is nil for a clean end (a Runner
+// that exited 0, or a stop).
+type attempt struct {
+	err  error
+	dir  string   // the Runner's log directory; empty if none was made
+	tail []string // the last lines of its host.log
+}
+
+// reportFailure prints one line for a failed Runner, with the reason and its
+// log directory, and the tail of host.log only for the first failure of a
+// streak: a permanent error must not repeat it on every retry.
+func (p *runner) reportFailure(who string, res attempt, delay time.Duration, first bool) {
+	logs := ""
+	if res.dir != "" {
+		logs = fmt.Sprintf(" (logs: %s)", res.dir)
+	}
+	p.con.warn(who, "%v%s; retrying in %s", res.err, logs, delay.Round(100*time.Millisecond))
+	if first {
+		for _, line := range res.tail {
+			p.con.warn(who, "  | %s", line)
 		}
 	}
 }
 
 // iterate is one Runner's life: create, register, run, copy out diagnostics,
 // destroy, deregister.
-func (p *runner) iterate(ctx context.Context, n int, who string) error {
+func (p *runner) iterate(ctx context.Context, n int, who string) attempt {
 	name := p.cfg.Identity.RunnerName(n)
 
 	// Opened before Create, so a create error is recorded too. If it cannot be
 	// made nothing has been created yet, and the Slot retries.
 	rd, err := p.logs.Runner(name)
 	if err != nil {
-		return fmt.Errorf("log directory for %s: %w", name, err)
+		return attempt{err: fmt.Errorf("log directory for %s: %w", name, err)}
 	}
-	defer rd.Close()
-	l := &runnerLog{con: p.con, who: who, host: rd.Host}
+	// rd is closed here unless an abandoned create took it over (see create).
+	closeRd := true
+	defer func() {
+		if closeRd {
+			rd.Close()
+		}
+	}()
+	// The tail sees every host.log line, so it is exactly the file's tail: it
+	// also covers create, JIT and abandon failures, not only script output.
+	logs := &tail{n: tailLines}
+	l := &runnerLog{con: p.con, who: who, host: io.MultiWriter(rd.Host, logs)}
+	fail := func(err error) attempt { return attempt{err: err, dir: rd.Dir, tail: logs.Lines()} }
 
-	// Never cancel a create: superradcompany/microsandbox#1687. Abandoned
-	// creates are handled by a later ticket (#36).
-	sb, err := p.cfg.Sandboxes.Create(context.WithoutCancel(ctx), name, p.spec.Options()...)
+	sb, abandoned, err := p.create(ctx, l, rd, name)
+	if abandoned {
+		closeRd = false
+		if ctx.Err() != nil {
+			return attempt{}
+		}
+		return fail(err)
+	}
 	if err != nil {
 		// Backstop for the CLI's pre-check: msb vanished after it passed.
 		if microsandbox.IsKind(err, microsandbox.ErrRuntimeNotInstalled) {
@@ -295,14 +366,13 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 		}
 		err = fmt.Errorf("create %s: %w", name, err)
 		l.warnFileOnly("%v", err)
-		return err
+		return fail(err)
 	}
 
 	var runnerID int64
 	var code int
 	var runErr error
 	var stopped string // why the Backend ended the sandbox, when it did
-	logs := &tail{n: tailLines}
 	if ctx.Err() == nil {
 		var jit github.JITConfig
 		jit, runErr = p.cfg.GitHub.GenerateJITConfig(ctx, name, []string{"self-hosted", p.cfg.Label})
@@ -310,7 +380,7 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 			runnerID = jit.RunnerID
 			l.info("runner %s started", name)
 			began := time.Now()
-			code, runErr = guest.Run(ctx, sb, jit.Encoded, p.dockerLoopMiB(), io.MultiWriter(rd.Host, logs))
+			code, runErr = guest.Run(ctx, sb, jit.Encoded, p.dockerLoopMiB(), l.host)
 			// Ask before destroy, which erases the evidence. Only for an
 			// abnormal end of the guest script, not for JIT or create errors.
 			if (runErr != nil || code != 0) && ctx.Err() == nil {
@@ -331,22 +401,19 @@ func (p *runner) iterate(ctx context.Context, n int, who string) error {
 
 	switch {
 	case runErr != nil:
-		return withReason(runErr, stopped)
+		return fail(withReason(runErr, stopped))
 	case ctx.Err() != nil:
-		return nil
+		return attempt{}
 	case code == 0:
 		l.info("runner finished; replacing VM")
+		return attempt{}
 	default:
-		for _, line := range logs.Lines() {
-			p.con.warn(who, "  | %s", line)
-		}
-		// An error, so the slot waits RetryDelay: a Runner that dies at once
-		// must not turn the Slot into a hot create loop.
-		err := withReason(fmt.Errorf("runner exited with status %d (logs: %s)", code, rd.Dir), stopped)
+		// An error, so the Slot backs off: a Runner that dies at once must not
+		// turn the Slot into a hot create loop.
+		err := withReason(fmt.Errorf("runner exited with status %d", code), stopped)
 		l.warnFileOnly("%v", err)
-		return err
+		return fail(err)
 	}
-	return nil
 }
 
 // createError marks a Self-test failure in Create itself (for example a failed
@@ -466,16 +533,27 @@ func (p *runner) selfTest(ctx context.Context, s spec.Spec) error {
 	return err
 }
 
+// destroy removes sb within destroyTimeout. A failed removal (anything but
+// not-found, a timeout included) stops the Pool: a sandbox that cannot be
+// removed would pile up replacement VMs. One rule here covers the Slot, the
+// Self-test and abandoned creates.
 func (p *runner) destroy(l *runnerLog, sb *microsandbox.Sandbox) {
 	if err := p.destroyOne(sb); err != nil {
 		l.warn("destroy %s: %v", sb.Name(), err)
+		p.fatal(fmt.Errorf("could not remove sandbox %s: %w", sb.Name(), err))
 	}
 }
 
 // destroyOne destroys and closes sb on a non-cancellable, bounded context, so a
 // signal never aborts it. A sandbox that is already gone counts as destroyed.
 func (p *runner) destroyOne(sb *microsandbox.Sandbox) error {
-	ctx, cancel := context.WithTimeout(context.Background(), destroyTimeout)
+	// Cleanup builds its runner without Run's defaults, so a zero timeout here
+	// would expire at once.
+	timeout := p.cfg.destroyTimeout
+	if timeout == 0 {
+		timeout = defaultDestroyTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	defer sb.Close()
 	if err := sb.Destroy(ctx); err != nil && !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
