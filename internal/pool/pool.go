@@ -150,7 +150,7 @@ type runner struct {
 	bg sync.WaitGroup
 
 	fatalMu sync.Mutex
-	stopErr  error
+	stopErr error
 }
 
 // prune applies retention to this Pool's log directories. Failures are only

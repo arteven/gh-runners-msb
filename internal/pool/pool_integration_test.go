@@ -169,7 +169,6 @@ func TestOneSlotFullLifecycle(t *testing.T) {
 			LogDir: logRoot,
 			Slots:  1, Label: "msb-docker", Repo: "o/r", Identity: id, Image: testImage,
 			GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-			RetryDelay: time.Second,
 		})
 	}()
 	stopped := false
@@ -327,7 +326,6 @@ func TestSelfTestFailureStopsThePool(t *testing.T) {
 		LogDir: logRoot,
 		Slots:  1, Label: "msb-docker", Repo: "o/bad", Identity: id, Image: testBadImage,
 		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
-		RetryDelay: time.Second,
 	})
 	if err == nil || !strings.Contains(err.Error(), "self-test failed") {
 		t.Fatalf("Run = %v, want a self-test failure", err)
