@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -100,5 +101,88 @@ func TestDefaultDirUnderUserConfig(t *testing.T) {
 	}
 	if filepath.Base(dir) != "gh-runners-msb" {
 		t.Errorf("dir = %q", dir)
+	}
+}
+
+func TestAcquireLockIsExclusiveAndReleasable(t *testing.T) {
+	dir := t.TempDir()
+	l, err := AcquireLock(dir, "abc123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = AcquireLock(dir, "abc123")
+	var le *LockedError
+	if !errors.As(err, &le) {
+		t.Fatalf("second AcquireLock = %v, want *LockedError", err)
+	}
+	if le.PID != os.Getpid() {
+		t.Fatalf("LockedError.PID = %d, want %d", le.PID, os.Getpid())
+	}
+	// A different Pool ID is independent.
+	other, err := AcquireLock(dir, "def456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Release()
+	if err := l.Release(); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := AcquireLock(dir, "abc123")
+	if err != nil {
+		t.Fatalf("lock must be takeable after Release: %v", err)
+	}
+	l2.Release()
+}
+
+func TestAcquireLockFileMode(t *testing.T) {
+	dir := t.TempDir()
+	l, err := AcquireLock(dir, "abc123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Release()
+	fi, err := os.Stat(filepath.Join(dir, "abc123.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("lock file mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestLockedErrorMessage(t *testing.T) {
+	if got := (&LockedError{PID: 42}).Error(); got != "lock held by pid 42" {
+		t.Fatal(got)
+	}
+	if got := (&LockedError{}).Error(); got != "lock held (pid unknown)" {
+		t.Fatal(got)
+	}
+}
+
+func TestStateDirHonoursXDGStateHome(t *testing.T) {
+	x := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", x)
+	got, err := StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(x, "gh-runners-msb")
+	if got != want {
+		t.Fatalf("StateDir = %q, want %q", got, want)
+	}
+	if fi, err := os.Stat(got); err != nil || !fi.IsDir() {
+		t.Fatalf("StateDir must create the directory: %v", err)
+	}
+}
+
+func TestStateDirIgnoresRelativeXDGStateHome(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", "relative/path")
+	t.Setenv("HOME", t.TempDir())
+	got, err := StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("StateDir = %q, want absolute", got)
 	}
 }
