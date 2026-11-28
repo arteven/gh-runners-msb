@@ -57,6 +57,19 @@ func (f *Fake) DeleteRunner(_ context.Context, id int64) error {
 	return nil
 }
 
+// ListRunners returns the registrations not yet deleted.
+func (f *Fake) ListRunners(context.Context) ([]github.Runner, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []github.Runner
+	for _, r := range f.regs {
+		if !slices.Contains(f.deleted, r.ID) {
+			out = append(out, github.Runner{ID: r.ID, Name: r.Name})
+		}
+	}
+	return out, nil
+}
+
 func (f *Fake) RepoInfo(context.Context) (github.RepoInfo, error) {
 	if f.RepoInfoErr != nil {
 		return github.RepoInfo{}, f.RepoInfoErr
