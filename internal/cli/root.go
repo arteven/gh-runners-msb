@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"io"
 
@@ -37,19 +36,8 @@ func NewRootCmd(version string) *cobra.Command {
 	root.Flags().BoolVar(&showVersion, "version", false, "print version information")
 
 	root.AddCommand(newUpCmd())
-	root.AddCommand(stubCmd("cleanup", "Remove leftover runners and sandboxes"))
+	root.AddCommand(newCleanupCmd())
 	return root
-}
-
-func stubCmd(verb, short string) *cobra.Command {
-	return &cobra.Command{
-		Use:   verb,
-		Short: short,
-		Args:  cobra.NoArgs,
-		RunE: func(*cobra.Command, []string) error {
-			return errors.New(verb + ": not implemented yet")
-		},
-	}
 }
 
 // writeVersion prints the extension, SDK/FFI and Image contract versions.

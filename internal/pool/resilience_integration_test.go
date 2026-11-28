@@ -37,6 +37,7 @@ func resilienceSetup(t *testing.T, repo string) (pool.Config, *microsandbox.Sand
 		LogDir: filepath.Join(t.TempDir(), "logs"),
 		Slots:  1, Label: "msb-docker", Repo: repo, Identity: id, Image: testImage,
 		GitHub: gh, Backend: backend, Sandboxes: lc.Sandboxes(), Out: &out, Err: &errOut,
+		StateDir: t.TempDir(),
 	}
 	return cfg, lc.Sandboxes(), gh, id, &out, &errOut
 }

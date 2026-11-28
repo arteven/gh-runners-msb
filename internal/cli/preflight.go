@@ -22,11 +22,20 @@ func checkHost(r repository.Repository) error {
 	return nil
 }
 
+// publicRule says what checkGitHub does about a public repository.
+type publicRule int
+
+const (
+	publicRefuse publicRule = iota // up without --allow-public-repo
+	publicAllow                    // up with --allow-public-repo
+	publicSkip                     // cleanup: it starts no Runner, so it is not checked
+)
+
 // checkGitHub refuses to continue unless the token can see the repository,
-// belongs to an admin of it, and (without allowPublic) the repository is not
+// belongs to an admin of it, and (under publicRefuse) the repository is not
 // public. repo is OWNER/REPO, for messages. Each refusal has its own message.
 // Admin is checked before public: the flag can't fix a missing admin right.
-func checkGitHub(ctx context.Context, gh github.Port, repo string, allowPublic bool) error {
+func checkGitHub(ctx context.Context, gh github.Port, repo string, public publicRule) error {
 	info, err := gh.RepoInfo(ctx)
 	if errors.Is(err, github.ErrNoToken) {
 		return errors.New(`no GitHub token for github.com; run "gh auth login"`)
@@ -37,7 +46,7 @@ func checkGitHub(ctx context.Context, gh github.Port, repo string, allowPublic b
 	if !info.Admin {
 		return fmt.Errorf("you must be an admin of %s to register self-hosted runners", repo)
 	}
-	if info.Public && !allowPublic {
+	if info.Public && public == publicRefuse {
 		return fmt.Errorf("%s is a public repository: a pull request from a fork could run code on your machine "+
 			"(see %s); pass --allow-public-repo to accept that", repo, selfHostedSecurityDoc)
 	}

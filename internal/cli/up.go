@@ -12,10 +12,13 @@ import (
 
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/spf13/cobra"
+	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 
 	"github.com/arteven/gh-runners-msb/internal/github"
 	"github.com/arteven/gh-runners-msb/internal/identity"
+	"github.com/arteven/gh-runners-msb/internal/msbprofile"
 	"github.com/arteven/gh-runners-msb/internal/pool"
+	"github.com/arteven/gh-runners-msb/internal/quotas"
 	"github.com/arteven/gh-runners-msb/internal/runlog"
 	"github.com/arteven/gh-runners-msb/internal/size"
 	"github.com/arteven/gh-runners-msb/internal/spec"
@@ -29,6 +32,7 @@ func newUpCmd() *cobra.Command {
 		slots    int
 		label    string
 		logs     string
+		image    string
 
 		allowPublic bool
 
@@ -38,7 +42,11 @@ func newUpCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "up",
 		Short: "Start runners for a repository",
-		Args:  cobra.NoArgs,
+		Long: `Start runners for a repository and keep a fixed number of them ready.
+
+On a remote msb Backend the plan's limits are read first, and settings that can
+never fit are refused. On the msb Free plan, use --slots 1 --cpus 1 --memory 1G.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Validate before any I/O.
 			if slots < 1 {
@@ -51,7 +59,7 @@ func newUpCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runUp(cmd, upOptions{repo: repoFlag, slots: slots, label: label, sizes: sizes, allowPublic: allowPublic, logs: logs})
+			return runUp(cmd, upOptions{repo: repoFlag, slots: slots, label: label, sizes: sizes, allowPublic: allowPublic, logs: logs, image: image})
 		},
 	}
 	f := cmd.Flags()
@@ -59,12 +67,23 @@ func newUpCmd() *cobra.Command {
 	f.IntVar(&slots, "slots", 5, "number of runners to keep ready")
 	f.StringVar(&label, "label", defaultLabel, "runner label that jobs target in runs-on")
 	f.StringVar(&logs, "logs", "", "directory for runner logs (default: <user cache dir>/gh-runners-msb/logs)")
+	f.StringVar(&image, "image", "", "Runner image, used as given and pulled only if missing (default: "+spec.DefaultImage+", refreshed at every start)")
 	f.BoolVar(&allowPublic, "allow-public-repo", false, "allow a public repository (fork PRs could run code on your machine)")
 	f.IntVar(&cpus, "cpus", int(spec.Defaults.CPUs), "virtual CPUs per runner")
 	f.StringVar(&memory, "memory", "4G", "memory per runner (e.g. 4G, 512MiB)")
 	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share")
 	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk")
 	return cmd
+}
+
+// imageConfig maps the --image flag onto pool.Config's Image and RefreshImage.
+// Only the default image is refreshed: a given image is used as given, even if
+// it is spelled like the default.
+func imageConfig(flag string) (image string, refresh bool) {
+	if flag == "" {
+		return spec.DefaultImage, true
+	}
+	return flag, false
 }
 
 // parseSizes turns the raw sizing flags into spec.Sizes. It is pure so every
@@ -101,39 +120,17 @@ type upOptions struct {
 	label string
 	sizes spec.Sizes
 	logs  string // empty: runlog.DefaultDir
+	image string // --image; empty: the default image, refreshed
 
 	allowPublic bool
 }
 
 func runUp(cmd *cobra.Command, o upOptions) error {
-	repo, err := resolveRepo(o.repo)
+	t, err := resolveTarget(o.repo, o.label)
 	if err != nil {
 		return err
 	}
-	if err := checkHost(repo); err != nil {
-		return err
-	}
-
-	dir, err := identity.DefaultDir()
-	if err != nil {
-		return fmt.Errorf("locating config dir: %w", err)
-	}
-	installID, err := identity.LoadOrCreateInstallID(dir)
-	if err != nil {
-		return fmt.Errorf("reading install ID: %w", err)
-	}
-	id := identity.NewPool(installID, repo.Host+"/"+repo.Owner+"/"+repo.Name, o.label)
-
 	logDir, err := resolveLogDir(o.logs)
-	if err != nil {
-		return err
-	}
-
-	backend, err := resolveBackend()
-	if err != nil {
-		return err
-	}
-	sandboxes, err := pinBackend(backend)
 	if err != nil {
 		return err
 	}
@@ -141,24 +138,87 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	gh := github.New(repo)
-	if err := checkGitHub(ctx, gh, displayRepo(repo), o.allowPublic); err != nil {
+	// Remote only: refuse settings the plan can never run, before anything else
+	// is asked of GitHub or msb. Warnings print now so a later refusal cannot
+	// hide them.
+	plan, err := quotas.Preflight(ctx, t.backend, o.slots, o.sizes)
+	if err != nil {
 		return err
 	}
+	for _, w := range plan.Warnings {
+		pool.Warnf(cmd.ErrOrStderr(), "%s", w)
+	}
 
+	gh := github.New(t.repo)
+	rule := publicRefuse
+	if o.allowPublic {
+		rule = publicAllow
+	}
+	if err := checkGitHub(ctx, gh, displayRepo(t.repo), rule); err != nil {
+		return err
+	}
+	stateDir, err := identity.StateDir()
+	if err != nil {
+		return fmt.Errorf("locating state dir: %w", err)
+	}
+
+	image, refresh := imageConfig(o.image)
 	return pool.Run(ctx, pool.Config{
-		Slots:     o.slots,
-		Label:     o.label,
-		Sizes:     o.sizes,
-		Repo:      displayRepo(repo),
-		Identity:  id,
-		GitHub:    gh,
-		Backend:   backend,
-		Sandboxes: sandboxes,
-		LogDir:    logDir,
-		Out:       cmd.OutOrStdout(),
-		Err:       cmd.ErrOrStderr(),
+		Slots:        o.slots,
+		Image:        image,
+		RefreshImage: refresh,
+		Label:        o.label,
+		Sizes:        o.sizes,
+		Repo:         displayRepo(t.repo),
+		Identity:     t.id,
+		GitHub:       gh,
+		Backend:      t.backend,
+		Plan:         plan.Plan,
+		Sandboxes:    t.sandboxes,
+		LogDir:       logDir,
+		StateDir:     stateDir,
+		Out:          cmd.OutOrStdout(),
+		Err:          cmd.ErrOrStderr(),
 	})
+}
+
+// target is what `up` and `cleanup` both resolve before touching GitHub or
+// msb, so the two verbs always agree on the Pool ID.
+type target struct {
+	repo      repository.Repository
+	id        identity.Pool
+	backend   msbprofile.Backend
+	sandboxes *microsandbox.Sandboxes
+}
+
+// resolveTarget resolves the repository, checks the host, derives the Pool ID
+// and pins the active Backend.
+func resolveTarget(repoFlag, label string) (target, error) {
+	repo, err := resolveRepo(repoFlag)
+	if err != nil {
+		return target{}, err
+	}
+	if err := checkHost(repo); err != nil {
+		return target{}, err
+	}
+	dir, err := identity.DefaultDir()
+	if err != nil {
+		return target{}, fmt.Errorf("locating config dir: %w", err)
+	}
+	installID, err := identity.LoadOrCreateInstallID(dir)
+	if err != nil {
+		return target{}, fmt.Errorf("reading install ID: %w", err)
+	}
+	id := identity.NewPool(installID, repo.Host+"/"+repo.Owner+"/"+repo.Name, label)
+	backend, err := resolveBackend()
+	if err != nil {
+		return target{}, err
+	}
+	sandboxes, err := pinBackend(backend)
+	if err != nil {
+		return target{}, err
+	}
+	return target{repo: repo, id: id, backend: backend, sandboxes: sandboxes}, nil
 }
 
 // resolveRepo uses -R when given; otherwise go-gh's Current, which already
