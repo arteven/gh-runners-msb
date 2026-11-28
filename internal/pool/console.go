@@ -27,6 +27,12 @@ func (c *console) line(w io.Writer, who, format string, args ...any) {
 func (c *console) info(who, format string, args ...any) { c.line(c.out, who, format, args...) }
 func (c *console) warn(who, format string, args ...any) { c.line(c.err, who, format, args...) }
 
+// Warnf writes one timestamped "[pool]" warning line to w, in the same layout
+// the Pool uses, for warnings raised before Run starts.
+func Warnf(w io.Writer, format string, args ...any) {
+	(&console{err: w, now: time.Now}).warn("pool", format, args...)
+}
+
 // tail keeps the last n complete lines written to it.
 type tail struct {
 	n     int
