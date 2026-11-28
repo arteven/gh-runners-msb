@@ -29,6 +29,7 @@ func newUpCmd() *cobra.Command {
 		slots    int
 		label    string
 		logs     string
+		image    string
 
 		allowPublic bool
 
@@ -51,7 +52,7 @@ func newUpCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runUp(cmd, upOptions{repo: repoFlag, slots: slots, label: label, sizes: sizes, allowPublic: allowPublic, logs: logs})
+			return runUp(cmd, upOptions{repo: repoFlag, slots: slots, label: label, sizes: sizes, allowPublic: allowPublic, logs: logs, image: image})
 		},
 	}
 	f := cmd.Flags()
@@ -59,12 +60,23 @@ func newUpCmd() *cobra.Command {
 	f.IntVar(&slots, "slots", 5, "number of runners to keep ready")
 	f.StringVar(&label, "label", defaultLabel, "runner label that jobs target in runs-on")
 	f.StringVar(&logs, "logs", "", "directory for runner logs (default: <user cache dir>/gh-runners-msb/logs)")
+	f.StringVar(&image, "image", "", "Runner image, used as given and pulled only if missing (default: "+spec.DefaultImage+", refreshed at every start)")
 	f.BoolVar(&allowPublic, "allow-public-repo", false, "allow a public repository (fork PRs could run code on your machine)")
 	f.IntVar(&cpus, "cpus", int(spec.Defaults.CPUs), "virtual CPUs per runner")
 	f.StringVar(&memory, "memory", "4G", "memory per runner (e.g. 4G, 512MiB)")
 	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share")
 	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk")
 	return cmd
+}
+
+// imageConfig maps the --image flag onto pool.Config's Image and RefreshImage.
+// Only the default image is refreshed: a given image is used as given, even if
+// it is spelled like the default.
+func imageConfig(flag string) (image string, refresh bool) {
+	if flag == "" {
+		return spec.DefaultImage, true
+	}
+	return flag, false
 }
 
 // parseSizes turns the raw sizing flags into spec.Sizes. It is pure so every
@@ -101,6 +113,7 @@ type upOptions struct {
 	label string
 	sizes spec.Sizes
 	logs  string // empty: runlog.DefaultDir
+	image string // --image; empty: the default image, refreshed
 
 	allowPublic bool
 }
@@ -146,18 +159,21 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		return err
 	}
 
+	image, refresh := imageConfig(o.image)
 	return pool.Run(ctx, pool.Config{
-		Slots:     o.slots,
-		Label:     o.label,
-		Sizes:     o.sizes,
-		Repo:      displayRepo(repo),
-		Identity:  id,
-		GitHub:    gh,
-		Backend:   backend,
-		Sandboxes: sandboxes,
-		LogDir:    logDir,
-		Out:       cmd.OutOrStdout(),
-		Err:       cmd.ErrOrStderr(),
+		Slots:        o.slots,
+		Label:        o.label,
+		Sizes:        o.sizes,
+		Image:        image,
+		RefreshImage: refresh,
+		Repo:         displayRepo(repo),
+		Identity:     id,
+		GitHub:       gh,
+		Backend:      backend,
+		Sandboxes:    sandboxes,
+		LogDir:       logDir,
+		Out:          cmd.OutOrStdout(),
+		Err:          cmd.ErrOrStderr(),
 	})
 }
 
