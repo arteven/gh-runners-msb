@@ -250,3 +250,21 @@ func TestDrainTreatsOtherDeleteErrorsAsBusy(t *testing.T) {
 		t.Errorf("stderr lacks the warning:\n%s", errOut.String())
 	}
 }
+
+// A Drain requested before Run starts is a clean stop before any startup step:
+// no Cleanup and no Self-test.
+func TestRunWithADrainAlreadyRequestedStopsCleanly(t *testing.T) {
+	drain := make(chan struct{})
+	close(drain)
+	var out bytes.Buffer
+	err := Run(t.Context(), Config{
+		Slots: 1, Label: "l", Repo: "o/r", Identity: identity.NewPool("id", "github.com/o/r", "l"),
+		GitHub: &githubtest.Fake{}, LogDir: t.TempDir(), StateDir: t.TempDir(), Out: &out, Err: &out, Drain: drain,
+	})
+	if err != nil {
+		t.Errorf("Run = %v, want nil", err)
+	}
+	if !strings.Contains(out.String(), "draining: 0 jobs running") || strings.Contains(out.String(), "self-test") {
+		t.Errorf("unexpected output:\n%s", out.String())
+	}
+}

@@ -130,13 +130,19 @@ func Run(parent context.Context, cfg Config) error {
 	var coord sync.WaitGroup
 	defer coord.Wait()
 	defer cancel()
-	coord.Go(func() {
-		select {
-		case <-cfg.Drain:
-			p.drain()
-		case <-kill.Done():
-		}
-	})
+	select {
+	case <-cfg.Drain:
+		// Already closed: drain before any startup step, not racing a goroutine.
+		p.drain()
+	default:
+		coord.Go(func() {
+			select {
+			case <-cfg.Drain:
+				p.drain()
+			case <-kill.Done():
+			}
+		})
+	}
 	p.prune()
 	// Startup Cleanup: remove a crashed Pool's leftovers. A Ctrl-C during it is a
 	// clean stop once in-flight destroys finish.
