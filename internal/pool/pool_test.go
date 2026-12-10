@@ -32,21 +32,35 @@ func TestNewSpecFollowsTheBackend(t *testing.T) {
 	}
 }
 
-// A cancelled parent context is a clean stop (exit 0), and the banner names
-// the Backend, never the key.
-func TestBannerShowsBackendAndParentCancellationIsACleanStop(t *testing.T) {
+// A cancelled parent context is a clean stop (exit 0) before the Pool started,
+// so it prints no banner.
+func TestCancelledParentContextIsACleanStopWithoutABanner(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var out bytes.Buffer
-	b := msbprofile.Backend{Kind: msbprofile.Remote, Source: msbprofile.SourceSaved, Profile: "work", URL: msbprofile.DefaultURL}
 	err := Run(ctx, Config{
 		Slots: 1, Label: "l", Repo: "o/r", Identity: identity.NewPool("id", "github.com/o/r", "l"),
-		GitHub: &githubtest.Fake{}, Backend: b, Plan: "remote plan: 1 running / 3 total", LogDir: t.TempDir(), StateDir: t.TempDir(), Out: &out, Err: &out,
+		GitHub: &githubtest.Fake{}, Plan: "remote plan: 1 running / 3 total", LogDir: t.TempDir(), StateDir: t.TempDir(), Out: &out, Err: &out,
 	})
 	if err != nil {
 		t.Errorf("Run = %v, want nil", err)
 	}
+	if strings.Contains(out.String(), "Maintaining") || strings.Contains(out.String(), "backend:") {
+		t.Errorf("banner printed for a Pool that never started:\n%s", out.String())
+	}
+}
+
+// The banner names the Backend, never the key, then the plan line.
+func TestBannerShowsBackendThenPlan(t *testing.T) {
+	var out bytes.Buffer
+	b := msbprofile.Backend{Kind: msbprofile.Remote, Source: msbprofile.SourceSaved, Profile: "work", URL: msbprofile.DefaultURL}
+	p := &runner{
+		cfg: Config{Slots: 1, Label: "l", Repo: "o/r", Backend: b, Plan: "remote plan: 1 running / 3 total"},
+		con: &console{out: &out, err: &out, now: time.Now},
+	}
+	p.banner()
 	for _, w := range []string{
+		"Maintaining 1 slots for o/r; label l",
 		`backend: remote (profile "work", saved) → https://api.microsandbox.dev`,
 		"[pool] remote plan: 1 running / 3 total",
 	} {

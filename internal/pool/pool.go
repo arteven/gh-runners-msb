@@ -175,11 +175,7 @@ func Run(parent context.Context, cfg Config) error {
 	if ctx.Err() != nil {
 		return p.fatalErr()
 	}
-	con.info("pool", "Maintaining %d slots for %s; label %s", cfg.Slots, cfg.Repo, cfg.Label)
-	con.info("pool", "backend: %s", cfg.Backend)
-	if cfg.Plan != "" {
-		con.info("pool", "%s", cfg.Plan)
-	}
+	p.banner()
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -207,6 +203,17 @@ func Run(parent context.Context, cfg Config) error {
 	p.bg.Wait()
 	// A parent cancellation (Ctrl-C) is a clean stop; only our own fatal is an error.
 	return p.fatalErr()
+}
+
+// banner is printed once the Pool has started: after the Self-test, never for
+// a Pool that stopped before it got going.
+func (p *runner) banner() {
+	cfg := p.cfg
+	p.con.info("pool", "Maintaining %d slots for %s; label %s", cfg.Slots, cfg.Repo, cfg.Label)
+	p.con.info("pool", "backend: %s", cfg.Backend)
+	if cfg.Plan != "" {
+		p.con.info("pool", "%s", cfg.Plan)
+	}
 }
 
 // newSpec picks the sandbox spec for the Backend. The zero Kind is local.
