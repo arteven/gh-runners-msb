@@ -295,7 +295,8 @@ func TestRunWithADrainAlreadyRequestedStopsCleanly(t *testing.T) {
 	if err != nil {
 		t.Errorf("Run = %v, want nil", err)
 	}
-	if !strings.Contains(out.String(), "draining: 0 jobs running") || strings.Contains(out.String(), "self-test") {
+	if !strings.Contains(out.String(), "draining: 0 jobs running") || strings.Contains(out.String(), "self-test") ||
+		strings.Contains(out.String(), "Maintaining") || strings.Contains(out.String(), "backend:") {
 		t.Errorf("unexpected output:\n%s", out.String())
 	}
 }

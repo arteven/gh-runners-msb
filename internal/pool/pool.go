@@ -169,10 +169,11 @@ func Run(parent context.Context, cfg Config) error {
 		if err := p.startSelfTest(ctx); err != nil {
 			return err
 		}
-		// A Ctrl-C is a clean stop, but a failed removal in the Self-test is not.
-		if ctx.Err() != nil {
-			return p.fatalErr()
-		}
+	}
+	// A Drain before the Pool started, or a Ctrl-C during startup, is a clean
+	// stop with no banner; a failed removal in the Self-test is not.
+	if ctx.Err() != nil {
+		return p.fatalErr()
 	}
 	con.info("pool", "Maintaining %d slots for %s; label %s", cfg.Slots, cfg.Repo, cfg.Label)
 	con.info("pool", "backend: %s", cfg.Backend)
