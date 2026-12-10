@@ -42,6 +42,11 @@ jobs:
    gh runners-msb cleanup -R OWNER/PRIVATE-REPO
    ```
    Expect `cleaned Pool <id> (… / label msb-docker) on <backend>: 1 sandboxes destroyed, 1 registrations deleted`. A second run prints `nothing to clean`.
+6. **Remote pulls `always` (remote Backend only).** The Self-test asks for pull policy `always` on the default image; the client sends it, but nothing so far shows the msb cloud server acts on it. This step answers the open assumption in #23 and #34.
+   - Note the digest behind `:1`: `docker buildx imagetools inspect ghcr.io/arteven/gh-runners-msb:1`.
+   - Republish `:1` with a new digest (run the `image` workflow with *Run workflow* on `master` after a change under `image/`), then start a Pool again: `gh runners-msb up -R OWNER/PRIVATE-REPO --slots 1`.
+   - In the Self-test's `host.log`, expect `self-test: starting (image …, pull policy always)`. Then check which digest msb reports for the Self-test sandbox (its dashboard or `msb` output). It must be the new one. A server that kept the cached older digest does not honour `always`.
+   - **Record the result as a comment on #34.** If remote does not honour `always`, do not ship v1.0.0 as is: resolve `:1` to a digest at Pool start and create the Runners from that digest.
 
 ## Maintainer notes
 

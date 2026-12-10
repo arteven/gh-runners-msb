@@ -44,7 +44,11 @@ func newUpCmd() *cobra.Command {
 		Long: `Start runners for a repository and keep a fixed number of them ready.
 
 On a remote msb Backend the plan's limits are read first, and settings that can
-never fit are refused. On the msb Free plan, use --slots 1 --cpus 1 --memory 1G.`,
+never fit are refused. On the msb Free plan, use --slots 1 --cpus 1 --memory 1G.
+
+To save flags, use a gh alias; extra arguments are appended:
+  gh alias set msb-free 'runners-msb up --slots 1 --cpus 1 --memory 1G'
+  gh msb-free -R OWNER/REPO`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Validate before any I/O.
