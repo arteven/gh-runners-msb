@@ -144,7 +144,7 @@ A Runner that hits the uptime cap is replaced, and the log says `likely the plan
 
 ## Runner images
 
-The default Runner image is `ghcr.io/arteven/gh-runners-msb:1`, rebuilt daily from [`image/`](image/Dockerfile).
+The default Runner image is `ghcr.io/arteven/gh-runners-msb:1`, rebuilt from [`image/`](image/Dockerfile) when `image/` changes or a new actions-runner is released (checked daily).
 
 ### Image contract `:1`
 

@@ -23,6 +23,8 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/arteven/gh-runners-msb
+  # Label holding the git tree hash of image/ the image was built from.
+  TREE_LABEL: dev.arteven.gh-runners-msb.image-tree
 
 jobs:
   resolve:
@@ -34,11 +36,14 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       build: ${{ steps.resolve.outputs.build }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          SHA: ${{ github.sha }}
+          TREE_LABEL: ${{ env.TREE_LABEL }}
         run: |
           set -euo pipefail
           tag=$(gh api repos/actions/runner/releases/latest --jq .tag_name)
@@ -56,15 +61,17 @@ jobs:
               exit 1
             fi
           fi
-          # The daily run only skips when :1-$v was built from this very commit.
-          # Skipping on the tag alone would drop a push publish that the
-          # schedule displaced from the pending slot of the shared group.
+          # The daily run only skips when :1-$v already holds the current image/
+          # tree. A new commit that leaves image/ alone must not republish :1, and
+          # a push publish that the schedule displaced from the pending slot of the
+          # shared group is still picked up, because its image/ tree differs.
           if [ "$build" = true ] && [ "$EVENT" = schedule ]; then
-            rev=$(docker buildx imagetools inspect "$IMAGE:1-$v" --format '{{json .Image}}' 2>/dev/null \
-              | jq -r '[.. | objects | .Labels? // empty | .["org.opencontainers.image.revision"] // empty] | first // empty' \
+            tree=$(git rev-parse HEAD:image)
+            have=$(docker buildx imagetools inspect "$IMAGE:1-$v" --format '{{json .Image}}' 2>/dev/null \
+              | jq -r '[.. | objects | .Labels? // empty | .["'"$TREE_LABEL"'"] // empty] | first // empty' \
               || true)
-            if [ "$rev" = "$SHA" ]; then
-              echo "::notice::Runner image $IMAGE:1-$v already published from $SHA, skipping."
+            if [ "$have" = "$tree" ]; then
+              echo "::notice::Runner image $IMAGE:1-$v already published from image/ tree $tree, skipping."
               build=false
             fi
           fi
@@ -88,11 +95,11 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: image
           platforms: ${{ matrix.platform }}
@@ -117,18 +124,20 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - id: tree
+        run: echo "hash=$(git rev-parse HEAD:image)" >> "$GITHUB_OUTPUT"
       - id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: image
           platforms: linux/amd64,linux/arm64
@@ -149,7 +158,8 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-      - uses: actions/attest@v4
+            ${{ env.TREE_LABEL }}=${{ steps.tree.outputs.hash }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
