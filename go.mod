@@ -5,7 +5,8 @@ go 1.26.7
 require (
 	github.com/cli/go-gh/v2 v2.17.0
 	github.com/spf13/cobra v1.10.2
-	github.com/superradcompany/microsandbox/sdk/go v0.8.2
+	github.com/spf13/pflag v1.0.9
+	github.com/superradcompany/microsandbox/sdk/go v0.8.4
 )
 
 require (
@@ -19,8 +20,7 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
-	github.com/spf13/pflag v1.0.9 // indirect
-	github.com/superradcompany/microsandbox/sdk/go/core v0.8.2 // indirect
+	github.com/superradcompany/microsandbox/sdk/go/core v0.8.4 // indirect
 	github.com/thlib/go-timezone-local v0.0.9 // indirect
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/term v0.47.0 // indirect
