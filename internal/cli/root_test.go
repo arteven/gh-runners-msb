@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/spf13/pflag"
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 )
@@ -210,5 +211,46 @@ func TestUpHelpMentionsTheFreePlanSettings(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "--slots 1 --cpus 1 --memory 1G") {
 		t.Errorf("help lacks the Free-plan settings:\n%s", out.String())
+	}
+}
+
+// A second `up` or `cleanup` for a held Pool ID is refused straight after flag
+// validation: before the Backend is resolved or anything is asked of msb or
+// GitHub, and without the "Pool stopped:" prefix.
+func TestHeldLockRefusesUpAndCleanupBeforeTheBackend(t *testing.T) {
+	emptyHome(t)
+	for _, k := range []string{"MSB_BACKEND", "MSB_PROFILE", "MSB_API_KEY", "MSB_API_URL", "MSB_CONFIG_PATH"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+	// A profile that cannot resolve: reaching the Backend would fail differently.
+	t.Setenv("MSB_BACKEND", "bogus")
+
+	cfgDir, err := identity.DefaultDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	installID, err := identity.LoadOrCreateInstallID(cfgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := identity.NewPool(installID, "github.com/o/r", "msb-docker")
+	stateDir, err := identity.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := identity.AcquireLock(stateDir, id.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+
+	want := fmt.Sprintf("another Pool for o/r / label msb-docker is already running (pid %d)", os.Getpid())
+	for _, verb := range []string{"up", "cleanup"} {
+		cmd := NewRootCmd("dev")
+		cmd.SetArgs([]string{verb, "-R", "o/r"})
+		if err := cmd.Execute(); err == nil || err.Error() != want {
+			t.Errorf("%s: err = %v, want %q", verb, err, want)
+		}
 	}
 }

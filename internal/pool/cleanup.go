@@ -14,9 +14,11 @@ import (
 	"github.com/arteven/gh-runners-msb/internal/identity"
 )
 
-// acquireLock takes the Pool's lock, or returns the "already running" error.
-// It runs before anything that can destroy a sandbox.
-func acquireLock(cfg Config) (*identity.Lock, error) {
+// AcquireLock takes the Pool's lock, or returns the "already running" error.
+// It uses cfg's StateDir, Identity, Repo and Label. The `up` and `cleanup` verbs
+// call it right after flag validation and hand the lock to Run or Cleanup in
+// Config.Lock; Run and Cleanup take their own when Config.Lock is nil.
+func AcquireLock(cfg Config) (*identity.Lock, error) {
 	if cfg.StateDir == "" {
 		return nil, errors.New("pool needs a state directory for its lock")
 	}
@@ -49,11 +51,13 @@ func Cleanup(ctx context.Context, cfg Config) error {
 		now = time.Now
 	}
 	con := &console{out: cfg.Out, err: cfg.Err, now: now}
-	lock, err := acquireLock(cfg)
-	if err != nil {
-		return err
+	if cfg.Lock == nil {
+		lock, err := AcquireLock(cfg)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
 	}
-	defer lock.Release()
 
 	const who = "pool"
 	con.info(who, "cleanup: Pool %s for %s; label %s", cfg.Identity.ID, cfg.Repo, cfg.Label)

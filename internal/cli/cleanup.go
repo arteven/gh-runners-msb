@@ -3,14 +3,12 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/arteven/gh-runners-msb/internal/github"
-	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/arteven/gh-runners-msb/internal/pool"
 )
 
@@ -39,10 +37,11 @@ func newCleanupCmd() *cobra.Command {
 }
 
 func runCleanup(cmd *cobra.Command, repoFlag, label string) error {
-	t, err := resolveTarget(repoFlag, label)
+	t, lock, err := resolveTarget(repoFlag, label)
 	if err != nil {
 		return err
 	}
+	defer lock.Release()
 
 	ctx, stop := interruptible(cmd.Context())
 	defer stop()
@@ -53,10 +52,6 @@ func runCleanup(cmd *cobra.Command, repoFlag, label string) error {
 	if err := checkGitHub(ctx, gh, displayRepo(t.repo), publicSkip); err != nil {
 		return err
 	}
-	stateDir, err := identity.StateDir()
-	if err != nil {
-		return fmt.Errorf("locating state dir: %w", err)
-	}
 	err = pool.Cleanup(ctx, pool.Config{
 		Label:     label,
 		Repo:      displayRepo(t.repo),
@@ -64,7 +59,8 @@ func runCleanup(cmd *cobra.Command, repoFlag, label string) error {
 		GitHub:    gh,
 		Backend:   t.backend,
 		Sandboxes: t.sandboxes,
-		StateDir:  stateDir,
+		StateDir:  t.stateDir,
+		Lock:      lock,
 		Out:       cmd.OutOrStdout(),
 		Err:       cmd.ErrOrStderr(),
 	})

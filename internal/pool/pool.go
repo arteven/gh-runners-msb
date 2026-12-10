@@ -46,6 +46,9 @@ type Config struct {
 	Out, Err  io.Writer
 	// StateDir holds the per-Pool lock file (identity.StateDir()).
 	StateDir string
+	// Lock is the Pool's lock when the caller already holds it (AcquireLock).
+	// The caller releases it. Nil: Run and Cleanup take and release their own.
+	Lock *identity.Lock
 	// LogDir is where each Runner's directory goes. Required: Run creates it
 	// 0700 when missing and uses it as-is otherwise.
 	LogDir string
@@ -112,11 +115,13 @@ func Run(parent context.Context, cfg Config) error {
 	}
 
 	// Before anything that can destroy a sandbox: one Pool per Pool ID.
-	lock, err := acquireLock(cfg)
-	if err != nil {
-		return err
+	if cfg.Lock == nil {
+		lock, err := AcquireLock(cfg)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
 	}
-	defer lock.Release()
 
 	// kill ends running jobs; ctx, derived from it, only stops refilling (the
 	// Drain level). Everything that means "stop refilling" uses ctx.

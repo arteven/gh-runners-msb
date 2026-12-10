@@ -172,6 +172,37 @@ func TestHeldLockRefusesRunAndCleanup(t *testing.T) {
 	}
 }
 
+// A caller that already holds the lock hands it over in Config.Lock: Run and
+// Cleanup must not try to take it a second time, and must leave it held.
+func TestRunAndCleanupUseTheCallersLock(t *testing.T) {
+	dir := t.TempDir()
+	id := identity.NewPool("id", "github.com/o/r", "l")
+	cfg := Config{
+		Slots: 1, Label: "l", Repo: "o/r", Identity: id, GitHub: &githubtest.Fake{},
+		StateDir: dir, LogDir: t.TempDir(), Out: &bytes.Buffer{}, Err: &bytes.Buffer{},
+	}
+	lock, err := AcquireLock(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Lock = lock
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := Run(ctx, cfg); err != nil {
+		t.Errorf("Run with the caller's lock = %v, want nil", err)
+	}
+	// Still held by the caller after Run returned.
+	if _, err := identity.AcquireLock(dir, id.ID); err == nil {
+		t.Error("Run released a lock it did not take")
+	}
+	lock.Release()
+	if l, err := identity.AcquireLock(dir, id.ID); err != nil {
+		t.Errorf("lock not free after the caller released it: %v", err)
+	} else {
+		l.Release()
+	}
+}
+
 func TestLockedMessageWithUnknownPID(t *testing.T) {
 	err := lockedMessage(Config{Repo: "o/r", Label: "l"}, &identity.LockedError{})
 	if want := "another Pool for o/r / label l is already running (pid unknown)"; err.Error() != want {

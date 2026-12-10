@@ -125,10 +125,11 @@ type upOptions struct {
 }
 
 func runUp(cmd *cobra.Command, o upOptions) error {
-	t, err := resolveTarget(o.repo, o.label)
+	t, lock, err := resolveTarget(o.repo, o.label)
 	if err != nil {
 		return err
 	}
+	defer lock.Release()
 	logDir, err := resolveLogDir(o.logs)
 	if err != nil {
 		return err
@@ -177,10 +178,6 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		}
 		return err
 	}
-	stateDir, err := identity.StateDir()
-	if err != nil {
-		return fmt.Errorf("locating state dir: %w", err)
-	}
 
 	image, refresh := imageConfig(o.image)
 	return poolStopped(pool.Run(kill, pool.Config{
@@ -196,7 +193,8 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		Plan:         plan.Plan,
 		Sandboxes:    t.sandboxes,
 		LogDir:       logDir,
-		StateDir:     stateDir,
+		StateDir:     t.stateDir,
+		Lock:         lock,
 		Out:          cmd.OutOrStdout(),
 		Err:          errOut,
 		Drain:        ctx.Done(),
@@ -220,27 +218,50 @@ type target struct {
 	id        identity.Pool
 	backend   msbprofile.Backend
 	sandboxes *microsandbox.Sandboxes
+	stateDir  string
 }
 
 // resolveTarget resolves the repository, checks the host, derives the Pool ID
-// and pins the active Backend.
-func resolveTarget(repoFlag, label string) (target, error) {
+// and takes the Pool lock, then pins the active Backend. The lock comes first
+// (Parent start order: validate flags, lock, resolve the Backend), so a second
+// `up` or `cleanup` for the same Pool ID is refused before it asks msb or
+// GitHub anything. The caller releases the lock.
+func resolveTarget(repoFlag, label string) (target, *identity.Lock, error) {
 	repo, err := resolveRepo(repoFlag)
 	if err != nil {
-		return target{}, err
+		return target{}, nil, err
 	}
 	if err := checkHost(repo); err != nil {
-		return target{}, err
+		return target{}, nil, err
 	}
 	dir, err := identity.DefaultDir()
 	if err != nil {
-		return target{}, fmt.Errorf("locating config dir: %w", err)
+		return target{}, nil, fmt.Errorf("locating config dir: %w", err)
 	}
 	installID, err := identity.LoadOrCreateInstallID(dir)
 	if err != nil {
-		return target{}, fmt.Errorf("reading install ID: %w", err)
+		return target{}, nil, fmt.Errorf("reading install ID: %w", err)
 	}
 	id := identity.NewPool(installID, repo.Host+"/"+repo.Owner+"/"+repo.Name, label)
+	stateDir, err := identity.StateDir()
+	if err != nil {
+		return target{}, nil, fmt.Errorf("locating state dir: %w", err)
+	}
+	lock, err := pool.AcquireLock(pool.Config{
+		StateDir: stateDir, Identity: id, Repo: displayRepo(repo), Label: label,
+	})
+	if err != nil {
+		return target{}, nil, err
+	}
+	t, err := pinTarget(repo, id, stateDir)
+	if err != nil {
+		lock.Release()
+		return target{}, nil, err
+	}
+	return t, lock, nil
+}
+
+func pinTarget(repo repository.Repository, id identity.Pool, stateDir string) (target, error) {
 	backend, err := resolveBackend()
 	if err != nil {
 		return target{}, err
@@ -249,7 +270,7 @@ func resolveTarget(repoFlag, label string) (target, error) {
 	if err != nil {
 		return target{}, err
 	}
-	return target{repo: repo, id: id, backend: backend, sandboxes: sandboxes}, nil
+	return target{repo: repo, id: id, backend: backend, sandboxes: sandboxes, stateDir: stateDir}, nil
 }
 
 // resolveRepo uses -R when given; otherwise go-gh's Current, which already
