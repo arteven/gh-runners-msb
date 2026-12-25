@@ -6,7 +6,8 @@
 // GitHub and a Runner image whose run.sh does real "jobs" (testdata/runner). It
 // needs Linux, KVM and that image; .github/workflows/cache-probe.yml runs it:
 //
-//	PROBE_IMAGE_TAR=/tmp/probe.tar go test -tags cacheprobe -timeout 36m -v ./internal/cacheprobe/
+//	PROBE_IMAGE_TAR=/tmp/probe.tar PROBE_TOKEN=... PROBE_REPO=OWNER/REPO PROBE_REF=refs/heads/...
+//	PROBE_SHA_1=<older> PROBE_SHA_2=<newer> PROBE_PR_REF=refs/pull/N/merge PROBE_PR_SHA=... go test -tags cacheprobe -timeout 36m -v ./internal/cacheprobe/
 //
 // Results are lines "PROBE <question> <key>=<value> ...". An answer the probe
 // could not get has failed=<cause> and turns the test red: timeout, guest-exit
@@ -17,13 +18,17 @@
 //	pool     the Pool's own lines, with seconds since the Pool started
 //	runner   one Runner's life, timed on the host
 //	tool     one step of a job, timed and metered in the guest
-//	links, apt, docker-build, owner, folder, missed, background, leftovers, rules, env
+//	action   how a real action got its tool, from its own log
+//	git, leak   actions/checkout and the kept .git folder; numbers of files with the token
+//	contributor the steps that received most
+//	apt, docker-build, owner, folder, missed, background, leftovers, rules, rustup, env
 //	         findings of a job; see testdata/runner/job.sh
 //	expect   what the prototype promises, and whether it held
 package cacheprobe
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -38,6 +43,7 @@ import (
 
 	"github.com/arteven/gh-runners-msb/internal/github"
 	"github.com/arteven/gh-runners-msb/internal/github/githubtest"
+	"github.com/arteven/gh-runners-msb/internal/guest"
 	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/arteven/gh-runners-msb/internal/msbprofile"
 	"github.com/arteven/gh-runners-msb/internal/pool"
@@ -53,6 +59,10 @@ var (
 
 	summary *os.File
 	outMu   sync.Mutex
+
+	token string // the workflow's own, for actions/checkout in the jobs
+	// redact removes it from everything this test prints.
+	redact = strings.NewReplacer()
 )
 
 // ---- output ----------------------------------------------------------------
@@ -61,6 +71,7 @@ var (
 func say(question, rest string) {
 	outMu.Lock()
 	defer outMu.Unlock()
+	rest = redact.Replace(rest)
 	fmt.Printf("PROBE %s %s\n", question, rest)
 	if summary != nil {
 		s := strings.NewReplacer("|", `\|`, "<", "&lt;").Replace(rest)
@@ -92,7 +103,7 @@ func kv(pairs ...any) string {
 func plain(prefix, line string) {
 	outMu.Lock()
 	defer outMu.Unlock()
-	fmt.Printf("  %s| %s\n", prefix, line)
+	fmt.Printf("  %s| %s\n", prefix, redact.Replace(line))
 }
 
 // ---- setup -----------------------------------------------------------------
@@ -112,6 +123,11 @@ func testMain(m *testing.M) int {
 			fmt.Fprint(f, "## Cache probe\n\n| Question | Result |\n|---|---|\n")
 		}
 	}
+	token = os.Getenv("PROBE_TOKEN")
+	os.Unsetenv("PROBE_TOKEN") // msb and the VMs' host processes do not need it
+	if token != "" {
+		redact = strings.NewReplacer(token, "***", base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)), "***")
+	}
 	if err := setup(tar); err != nil {
 		say("setup", kv("failed", "probe-broken", "error", err))
 		return 1
@@ -120,6 +136,14 @@ func testMain(m *testing.M) int {
 }
 
 func setup(tar string) error {
+	if token == "" {
+		return errors.New("PROBE_TOKEN is empty")
+	}
+	for _, k := range []string{"PROBE_REPO", "PROBE_REF", "PROBE_SHA_1", "PROBE_SHA_2", "PROBE_PR_REF", "PROBE_PR_SHA"} {
+		if os.Getenv(k) == "" {
+			return fmt.Errorf("%s is empty", k)
+		}
+	}
 	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("KVM is not usable: %w", err)
@@ -156,15 +180,12 @@ func setup(tar string) error {
 // ---- jobs and the fake GitHub ----------------------------------------------
 
 type job struct {
-	args func() string // what run.sh gets; called when the Runner registers
-	gh   github.Job    // what GitHub says about it afterwards
+	args string     // what run.sh gets
+	gh   github.Job // what GitHub says about it afterwards
 	// Promises of the prototype; empty is not checked.
 	sees    string // the markers the job finds
 	verdict string // part of the Pool's save line
-}
-
-func do(format string, a ...any) func() string {
-	return func() string { return fmt.Sprintf(format, a...) }
+	stopped bool   // a process it left behind is stopped and the disk unmounted
 }
 
 // push is a successful job for a push to the default branch: trusted.
@@ -187,6 +208,18 @@ type port struct {
 	byID   map[int64]int
 	byName map[string]int
 	ids    map[string]int64
+	// deletes counts DeleteRunner calls that succeeded, by Runner ID.
+	deletes map[int64]int
+}
+
+func (p *port) DeleteRunner(ctx context.Context, id int64) error {
+	err := p.Fake.DeleteRunner(ctx, id)
+	if err == nil {
+		p.mu.Lock()
+		p.deletes[id]++
+		p.mu.Unlock()
+	}
+	return err
 }
 
 func (p *port) GenerateJITConfig(ctx context.Context, name string, labels []string) (github.JITConfig, error) {
@@ -198,7 +231,7 @@ func (p *port) GenerateJITConfig(ctx context.Context, name string, labels []stri
 	defer p.mu.Unlock()
 	c.Encoded = "idle"
 	if p.next < len(p.jobs) {
-		c.Encoded = p.jobs[p.next].args()
+		c.Encoded = "token=" + token + " " + p.jobs[p.next].args
 		p.byID[c.RunnerID], p.byName[name], p.ids[name] = p.next, p.next, c.RunnerID
 		p.next++
 		p.SetBusy(c.RunnerID, true)
@@ -231,6 +264,9 @@ type scenario struct {
 	cache *pool.CacheConfig
 	jobs  []job
 	limit time.Duration // for all jobs together
+	// drain starts the Drain as soon as the first job is over, while its Runner
+	// still cleans up the cache.
+	drain bool
 }
 
 // runner is what the host saw of one Runner, from its host.log.
@@ -242,6 +278,7 @@ type runner struct {
 	lease      string // the Pool's line about the copy
 	verdict    string // the Pool's line about the save
 	unmount    string // the prelude's line
+	stopped    int    // processes the prelude stopped
 	sees       string
 	replaced   bool // the Slot moved on and this Runner has no "finished" line
 }
@@ -315,7 +352,7 @@ func (w *watch) read(r *runner, now time.Time) {
 			q, rest, _ := strings.Cut(strings.TrimPrefix(msg, "@probe "), " ")
 			say(q, "scenario="+w.sc.name+" "+rest)
 			if strings.Contains(rest, " failed=") || strings.HasPrefix(rest, "failed=") {
-				w.t.Errorf("%s: %s", q, rest)
+				w.t.Errorf("%s: %s", q, redact.Replace(rest))
 			}
 			if _, s, ok := strings.Cut(rest, " sees="); ok {
 				r.sees, _, _ = strings.Cut(s, " ")
@@ -327,6 +364,9 @@ func (w *watch) read(r *runner, now time.Time) {
 			if _, id, ok := w.gh.jobOf(r.name); ok {
 				w.gh.SetBusy(id, false)
 			}
+		case msg == guest.JobOver:
+			plain(w.sc.name, msg)
+			mark("job-over")
 		case msg == "Docker ready; starting GitHub listener":
 			mark("docker")
 		case fromPool && strings.HasPrefix(msg, "cache: v"):
@@ -340,6 +380,9 @@ func (w *watch) read(r *runner, now time.Time) {
 			r.verdict = strings.TrimPrefix(msg, "cache: ")
 		case strings.HasPrefix(msg, "cache: "):
 			plain(w.sc.name, msg)
+			if strings.HasPrefix(msg, "cache: stopped process") {
+				r.stopped++
+			}
 			if strings.Contains(msg, "unmount") || strings.Contains(msg, "did not stop") {
 				mark("unmounted")
 				r.unmount = strings.TrimPrefix(msg, "cache: ")
@@ -409,17 +452,17 @@ func (c *console) Write(p []byte) (int, error) {
 	}
 }
 
-// play runs sc's Pool until every job is over, drains it, and returns the
-// Runner of each job (nil where there was none).
-func play(t *testing.T, sc scenario) []*runner {
+// play runs sc's Pool until every job is over, drains it and reports.
+func play(t *testing.T, sc scenario) {
 	lc, err := microsandbox.NewLocalContext(microsandbox.LocalOptions{})
 	if err != nil {
 		say("scenario", kv("scenario", sc.name, "failed", "pool", "error", err))
 		t.Fatal(err)
 	}
 	sandboxes := lc.Sandboxes()
-	id := identity.NewPool("cacheprobe", "github.com/o/"+sc.name, "probe")
-	gh := &port{Fake: &githubtest.Fake{}, jobs: sc.jobs, byID: map[int64]int{}, byName: map[string]int{}, ids: map[string]int64{}}
+	repo := os.Getenv("PROBE_REPO")
+	id := identity.NewPool("cacheprobe", "github.com/"+repo, sc.name) // each scenario its own Pool ID
+	gh := &port{Fake: &githubtest.Fake{}, jobs: sc.jobs, byID: map[int64]int{}, byName: map[string]int{}, ids: map[string]int64{}, deletes: map[int64]int{}}
 	w := &watch{t: t, sc: sc, gh: gh, prefix: id.Prefix(), logs: filepath.Join(t.TempDir(), "logs")}
 	con := &console{name: sc.name, begin: time.Now()}
 
@@ -430,7 +473,7 @@ func play(t *testing.T, sc scenario) []*runner {
 	state := t.TempDir()
 	go func() {
 		done <- pool.Run(ctx, pool.Config{
-			Slots: sc.slots, Label: "probe", Repo: "o/" + sc.name, Identity: id, Sizes: sc.sizes, Image: image,
+			Slots: sc.slots, Label: "probe", Repo: repo, Identity: id, Sizes: sc.sizes, Image: image,
 			GitHub: gh, Backend: msbprofile.Backend{Kind: msbprofile.Local}, Sandboxes: sandboxes,
 			Out: con, Err: con, StateDir: state, LogDir: w.logs, Drain: drain, Cache: sc.cache,
 		})
@@ -440,11 +483,16 @@ func play(t *testing.T, sc scenario) []*runner {
 		say("scenario", kv("scenario", sc.name, "failed", cause, "error", err))
 		t.Errorf("%s: %v", sc.name, err)
 	}
-	returned := false
+	returned, draining := false, false
 	// until scans until ok, or the Pool returned, or limit passed.
 	until := func(limit time.Duration, ok func() bool) bool {
 		for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 			w.scan()
+			if r := w.ofJob(0); sc.drain && !draining && r != nil && !r.at["job-over"].IsZero() {
+				draining = true
+				say("drain", kv("scenario", sc.name, "t", time.Since(con.begin), "started_after_job_over_s", time.Since(r.at["job-over"])))
+				close(drain)
+			}
 			if ok() {
 				return true
 			}
@@ -473,7 +521,9 @@ func play(t *testing.T, sc scenario) []*runner {
 		fail("timeout", fmt.Errorf("not every job was over after %s", sc.limit))
 		kill()
 	}
-	close(drain)
+	if !draining {
+		close(drain)
+	}
 	if !returned && !until(3*time.Minute, never) {
 		fail("timeout", errors.New("the Pool did not stop 3 min after the Drain"))
 		kill()
@@ -489,7 +539,10 @@ func play(t *testing.T, sc scenario) []*runner {
 		out[k] = w.ofJob(k)
 	}
 	w.report(out)
-	return out
+	if sc.drain {
+		// Twice: the sweep of the Drain, then the Pool's normal deregistration.
+		say("drain", kv("scenario", sc.name, "deletes_of_the_finishing_runner", w.deletes(0)))
+	}
 }
 
 func (w *watch) report(jobs []*runner) {
@@ -507,15 +560,31 @@ func (w *watch) report(jobs []*runner) {
 			"docker_s", r.between("started", "docker"), "job_s", r.between("listening", "done"),
 			// End: guest's cleanup, then copy-out, destroy and save.
 			"guest_cleanup_s", r.between("done", "unmounted"), "end_s", r.between("done", "finished"),
-			"replaced_without_result", r.replaced, "unmount", r.unmount, "copy", lease, "verdict", r.verdict))
+			"stopped_processes", r.stopped, "replaced_without_result", r.replaced, "unmount", r.unmount, "copy", lease, "verdict", r.verdict))
 		j := w.sc.jobs[k]
 		if j.sees != "" {
 			say("expect", kv("scenario", w.sc.name, "job", k+1, "sees", r.sees, "want", j.sees, "ok", r.sees == j.sees))
+		}
+		if j.stopped {
+			say("expect", kv("scenario", w.sc.name, "job", k+1, "stopped_processes", r.stopped, "unmount", r.unmount, "want", "at least one stopped, disk unmounted",
+				"ok", r.stopped > 0 && r.unmount == "disk unmounted"))
 		}
 		if j.verdict != "" {
 			say("expect", kv("scenario", w.sc.name, "job", k+1, "verdict", r.verdict, "want", j.verdict, "ok", strings.Contains(r.verdict, j.verdict)))
 		}
 	}
+}
+
+// deletes is how often GitHub let go of job k's Runner.
+func (w *watch) deletes(k int) int {
+	w.gh.mu.Lock()
+	defer w.gh.mu.Unlock()
+	for id, n := range w.gh.byID {
+		if n == k {
+			return w.gh.deletes[id]
+		}
+	}
+	return 0
 }
 
 func either(r *runner, a, b string) string {
@@ -577,70 +646,59 @@ func TestCacheProbe(t *testing.T) {
 		return d
 	}
 
+	env := os.Getenv
+	pr := push()
+	pr.Event, pr.Branch, pr.OnDefaultBranch = "pull_request", "feature", false
+
 	// The reference for Runner start time, alone on the host.
 	t.Run("nocache", func(t *testing.T) {
-		play(t, scenario{name: "nocache", slots: 1, sizes: big, limit: 5 * time.Minute,
-			jobs: []job{{args: do("noop"), gh: push()}, {args: do("noop"), gh: push()}}})
+		play(t, scenario{name: "nocache", slots: 1, sizes: big, limit: 5 * time.Minute, jobs: []job{{args: "noop", gh: push()}}})
 	})
 
-	// Questions 1 to 4, 7 (real Gradle daemon) and 8, with production's default
-	// least growth. One Slot and nothing in parallel: these are the measurements.
+	// Real actions and every package manager, twice, the second time on a newer
+	// commit. Then a Gradle daemon that outlives its job, and the Runner after
+	// it. Production's defaults; one Slot and nothing in parallel.
 	t.Run("tools", func(t *testing.T) {
 		play(t, scenario{name: "tools", slots: 1, sizes: big, limit: 22 * time.Minute,
 			cache: &pool.CacheConfig{Dir: dir(t, "tools"), MinGrowth: 100 << 20},
 			jobs: []job{
-				{args: do("tools 1 600"), gh: push(), verdict: "saved v"},
-				{args: do("tools 2 360"), gh: push()},
-				{args: do("gradle-daemon"), gh: push()},
+				{args: "tools 1 600 " + env("PROBE_SHA_1") + " " + env("PROBE_REF"), gh: push(), verdict: "saved v"},
+				{args: "tools 2 360 " + env("PROBE_SHA_2") + " " + env("PROBE_REF"), gh: push()},
+				{args: "gradle-daemon", gh: push(), verdict: "saved v", stopped: true},
+				{args: "gradle-after", gh: push(), sees: "gradle-daemon=intact,"},
 			}})
 	})
 
-	// Question 5, 7 (a root process that outlives the job), then 6 on the cache
-	// that is left: a new Pool on the same directory.
-	t.Run("rules-and-slots", func(t *testing.T) {
+	// actions/checkout with the whole history, then a pull request with the
+	// default depth on top of it.
+	t.Run("history", func(t *testing.T) {
+		play(t, scenario{name: "history", slots: 1, sizes: small, limit: 5 * time.Minute,
+			cache: &pool.CacheConfig{Dir: dir(t, "history")},
+			jobs: []job{
+				{args: "checkout 1 0 " + env("PROBE_SHA_1") + " " + env("PROBE_REF"), gh: push(), verdict: "saved v"},
+				{args: "checkout 2 0 " + env("PROBE_SHA_2") + " " + env("PROBE_REF"), gh: push()},
+				{args: "checkout 3 1 " + env("PROBE_PR_SHA") + " " + env("PROBE_PR_REF"), gh: pr, verdict: "not saved"},
+			}})
+	})
+
+	// Who may write the cache, a root process that outlives its job, and a Drain
+	// that starts while the cache is being cleaned up; the last Pool looks at
+	// what that one saved.
+	t.Run("rules", func(t *testing.T) {
 		cache := &pool.CacheConfig{Dir: dir(t, "rules"), MinGrowth: 20 << 20}
-		t.Run("rules", func(t *testing.T) {
-			pr, bad := push(), push()
-			pr.Event, pr.Branch, pr.OnDefaultBranch = "pull_request", "feature", false
-			bad.Conclusion = "failure"
-			const base = "base=base,root-only-readable=true,"
-			play(t, scenario{name: "rules", slots: 1, sizes: small, cache: cache, limit: 6 * time.Minute, jobs: []job{
-				{args: do("rules base base"), gh: push(), sees: "nothing", verdict: "saved v"},
-				{args: do("rules pull_request pr"), gh: pr, sees: base, verdict: "not saved: the event is not"},
-				{args: do("rules failed_job failed"), gh: bad, sees: base, verdict: "not saved: the job did not succeed"},
-				{args: do("rules survivor -"), gh: push(), sees: base, verdict: "not saved: disk was not unmounted cleanly"},
-				{args: do("rules last -"), gh: push(), sees: base, verdict: "not saved: grew less"},
-			}})
-		})
-		t.Run("slots", func(t *testing.T) {
-			// Round 1: both jobs end at the same second. Round 2: the second job
-			// still runs when the first one's copy is saved.
-			same := sync.OnceValue(func() int64 { return time.Now().Add(20 * time.Second).Unix() })
-			until := func(name string, end func() int64) func() string {
-				return func() string { return fmt.Sprintf("rules %s %s %d", name, name, end()) }
-			}
-			in := func(d time.Duration) func() int64 { return func() int64 { return time.Now().Add(d).Unix() } }
-			rs := play(t, scenario{name: "slots", slots: 2, sizes: small, cache: cache, limit: 6 * time.Minute, jobs: []job{
-				{args: until("slot-a", same), gh: push()},
-				{args: until("slot-b", same), gh: push()},
-				{args: until("slot-c", in(3*time.Second)), gh: push()},
-				{args: until("slot-d", in(35*time.Second)), gh: push()},
-			}})
-			for round := range 2 {
-				saved, changed, other := 0, 0, 0
-				for _, r := range rs[2*round : 2*round+2] {
-					switch {
-					case r != nil && strings.HasPrefix(r.verdict, "saved v"):
-						saved++
-					case r != nil && strings.Contains(r.verdict, "changed since this Runner started"):
-						changed++
-					default:
-						other++
-					}
-				}
-				say("expect", kv("scenario", "slots", "round", round+1, "saved", saved, "changed_since_start", changed, "other", other,
-					"ok", saved == 1 && changed == 1))
-			}
-		})
+		const base = "base=intact,"
+		const root = "root-only-readable=true,"
+		play(t, scenario{name: "rules", slots: 1, sizes: small, cache: cache, limit: 6 * time.Minute, jobs: []job{
+			{args: "rules base base", gh: push(), sees: "nothing", verdict: "saved v"},
+			{args: "rules pull_request pull_request", gh: pr, sees: base + root, verdict: "not saved: the event is not"},
+			{args: "rules survivor survivor", gh: push(), sees: base + root, verdict: "saved v", stopped: true},
+			{args: "rules after-survivor -", gh: push(), sees: base + "survivor=intact," + root, verdict: "not saved: grew less"},
+		}})
+		play(t, scenario{name: "drain", slots: 1, sizes: small, cache: cache, limit: 3 * time.Minute, drain: true, jobs: []job{
+			{args: "rules drain drain", gh: push(), sees: base + "survivor=intact," + root, verdict: "saved v"},
+		}})
+		play(t, scenario{name: "after-drain", slots: 1, sizes: small, cache: cache, limit: 3 * time.Minute, jobs: []job{
+			{args: "rules after-drain -", gh: push(), sees: base + "survivor=intact,drain=intact," + root},
+		}})
 	})
 }

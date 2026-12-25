@@ -1,6 +1,6 @@
 #!/bin/bash
 # PROBE for #62. Stand-in for actions-runner's run.sh: the "JIT config" is the
-# job to run, or "idle". Like the real one it runs one job as runner in
+# job to run, or "idle", after "token=<the job's token> ". Like the real one it runs one job as runner in
 # /home/runner, then kills the processes the job left that still carry its
 # RUNNER_TRACKING_ID, and exits 0 whatever the job's result.
 set -u
@@ -11,8 +11,14 @@ export RUNNER_TOOL_CACHE=/home/runner/_work/_tool RUNNER_TEMP=/home/runner/_work
 mkdir -p _diag "$RUNNER_TEMP" "$RUNNER_TOOL_CACHE"
 echo '@event listening'
 if [ "$2" = idle ]; then while :; do sleep 1; done; fi
+config=$2
+case $config in token=*)
+  # As secret as in a real job: only for action.py, never printed.
+  (umask 077; t=${config%% *}; printf %s "${t#token=}" >"$HOME/.probe-token")
+  config=${config#* } ;;
+esac
 export RUNNER_TRACKING_ID="github_$$_$RANDOM"
-read -ra job <<<"$2"
+read -ra job <<<"$config"
 # Its own output file, not our stdout: the real runner gives steps a pipe of its
 # own, so a process the job leaves behind cannot hold ours open.
 out=_diag/job.out
@@ -27,6 +33,7 @@ for e in /proc/[0-9]*/environ; do
     kill -9 "$p" 2>/dev/null && killed=$((killed + 1))
   fi
 done
+rm -f "$HOME/.probe-token"
 sleep 1 # let tail catch up
 kill "$tail_pid"
 echo '@event done'

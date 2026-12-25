@@ -34,6 +34,60 @@ jobs:
           want=$(curl -fsSL --retry 3 https://services.gradle.org/distributions/gradle-8.14.3-wrapper.jar.sha256)
           echo "$want  gradle-wrapper.jar" | sha256sum -c -
 
+      # Never run here: the runner downloads the code of every listed action at the
+      # start of a job, and the next step takes it from there into the probe image.
+      - uses: actions/setup-node@v6
+        if: false
+      - uses: actions/setup-python@v6
+        if: false
+      - uses: actions/setup-java@v5
+        if: false
+      - uses: actions/setup-dotnet@v5
+        if: false
+      - uses: oven-sh/setup-bun@v2
+        if: false
+      - uses: astral-sh/setup-uv@v7
+        if: false
+
+      - name: Code of the real actions
+        run: |
+          set -euo pipefail
+          from=$(dirname "$RUNNER_WORKSPACE")/_actions
+          to=internal/cacheprobe/testdata/runner/actions
+          mkdir -p "$to"
+          echo "$GITHUB_REPOSITORY" > "$to/repository"
+          missing=0
+          for a in actions/checkout actions/setup-go actions/setup-node actions/setup-python actions/setup-java \
+                   actions/setup-dotnet oven-sh/setup-bun astral-sh/setup-uv; do
+            dir=$(find "$from/$a" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)
+            if [ -z "$dir" ] || ! compgen -G "$dir/action.y*ml" >/dev/null; then
+              echo "::error::the runner did not download $a into $from/$a"; missing=1; continue
+            fi
+            mkdir -p "$to/$a" && cp -R "$dir/." "$to/$a/"
+            # A real job downloads these too, before its first step; the probe cannot meter that.
+            echo "PROBE action-code name=$a ref=$(basename "$dir") tar_gz_kib=$(( $(tar -C "$dir" -cz . | wc -c) / 1024 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$missing"
+
+      # Job 1 checks out the parent of this commit, job 2 this commit.
+      - name: Commits to check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
+          pr=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/pull" --jq '.[] | select(.ref | endswith("/merge")) | .ref + " " + .object.sha' | tail -n 1)
+          [ -n "$parent" ] && [ -n "$pr" ] || { echo "::error::no parent commit or no pull request merge ref"; exit 1; }
+          {
+            echo "PROBE_REPO=$GITHUB_REPOSITORY"
+            echo "PROBE_REF=$GITHUB_REF"
+            echo "PROBE_SHA_1=$parent"
+            echo "PROBE_SHA_2=$GITHUB_SHA"
+            echo "PROBE_PR_REF=${pr% *}"
+            echo "PROBE_PR_SHA=${pr#* }"
+          } | tee -a "$GITHUB_ENV"
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
@@ -74,4 +128,5 @@ jobs:
       - name: Probe
         env:
           PROBE_IMAGE_TAR: ${{ runner.temp }}/probe.tar
+          PROBE_TOKEN: ${{ github.token }} # contents: read; for actions/checkout in the VMs
         run: go test -tags cacheprobe -count=1 -timeout 36m -v ./internal/cacheprobe/
