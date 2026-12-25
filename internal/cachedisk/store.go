@@ -265,7 +265,7 @@ type Action int
 
 const (
 	Keep  Action = iota // leave the cache as it is
-	Save                // make the copy the current image
+	Save                // make the copy the current image, without what was deleted from it
 	Reset               // start over from empty
 )
 
@@ -281,6 +281,9 @@ func (s *Store) Update(l *Lease, u Usage, decide func(State) Action) error {
 	case Save:
 		next := s.state
 		next.Version, next.Empty, next.Used, next.Saved = s.state.Version+1, false, u.Used, s.now()
+		if err := eraseFree(l.Path); err != nil {
+			return err
+		}
 		// On disk before meta.json names it, so a power cut cannot leave the
 		// cache pointing at half an image.
 		if err := syncFile(l.Path); err != nil {

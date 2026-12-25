@@ -14,7 +14,8 @@ type Usage struct{ Used, Size int64 }
 // inspect reads the superblock of a raw ext4 image from the host. It fails
 // unless the filesystem was unmounted cleanly, so a disk whose VM died with it
 // mounted is never saved. Reading it here also means the guest's word is not
-// needed for how full the disk is.
+// needed for how full the disk is. It does not prove that the guest finished
+// preparing the disk: a VM that shuts down unmounts it cleanly by itself.
 func inspect(path string) (Usage, error) {
 	f, err := os.Open(path)
 	if err != nil {

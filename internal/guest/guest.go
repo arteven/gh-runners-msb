@@ -31,6 +31,9 @@ var (
 // over and before it gets the cache disk ready to be saved.
 const JobOver = "cache: job over; preparing the disk"
 
+// DiskReady is its last line with a cache, printed only if the disk may be saved.
+const DiskReady = "cache: disk ready"
+
 // Run starts dockerd and the JIT runner in sb and blocks until the script
 // exits. cacheDir is where the Cache disk (up --cache) is mounted in
 // sb, or empty: Docker's data and package managers' downloads then live there,

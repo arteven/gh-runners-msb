@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
@@ -473,6 +474,7 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache 
 	deleted := false  // a sweep already deregistered this Runner
 	oldCache := false // the cache changed before this Runner started
 	ran := false      // the guest script was started
+	var diskReady atomic.Bool
 	var began time.Time
 	cacheDir, cacheVersion := "", int64(noCache)
 	if lease != nil {
@@ -493,7 +495,8 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache 
 				ran = true
 				l.info("runner %s started", name)
 				began = time.Now()
-				out := &lineWatch{w: l.host, line: guest.JobOver, seen: func() { p.markFinishing(n) }}
+				out := &lineWatch{line: guest.JobOver, seen: func() { p.markFinishing(n) },
+					w: &lineWatch{line: guest.DiskReady, seen: func() { diskReady.Store(true) }, w: l.host}}
 				code, runErr = guest.Run(runCtx, sb, jit.Encoded, p.dockerLoopMiB(), cacheDir, p.cfg.Repo, out)
 				deleted = p.untrack(n)
 				// Ask before destroy, which erases the evidence. Only for an
@@ -517,10 +520,13 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache 
 		p.deregister(l, runnerID)
 	}
 	if lease != nil && ran && !deleted {
-		if destroyed && runErr == nil && code == 0 && runCtx.Err() == nil {
-			p.updateCache(kill, l, lease, name, runnerID, began)
-		} else {
+		switch {
+		case !destroyed || runErr != nil || code != 0 || runCtx.Err() != nil:
 			l.info("cache: not saved: the runner did not end cleanly (base v%d)", cacheVersion)
+		case !diskReady.Load():
+			l.info("cache: not saved: the disk could not be prepared; see the runner's log (base v%d)", cacheVersion)
+		default:
+			p.updateCache(kill, l, lease, name, runnerID, began)
 		}
 	}
 

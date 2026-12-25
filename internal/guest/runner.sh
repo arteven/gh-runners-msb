@@ -47,9 +47,9 @@ cache_git_save() {
   done
 }
 # cache_finish leaves the cache disk consistent and free of service data once
-# the job is over. The host checks that the disk was unmounted cleanly before it
-# saves it, so a failure here only costs the save. Whatever could leave a secret
-# on the disk must return before the unmount.
+# the job is over. The host saves a disk only after the last line here, so a
+# failure only costs the save. Whatever could leave a secret in a file on the disk
+# must return before that; the host erases what deleted files left behind.
 cache_finish() {
   local i ids m n rustup=/home/runner/.cargo/bin/rustup
   echo 'cache: job over; preparing the disk' # guest.JobOver
@@ -82,16 +82,13 @@ cache_finish() {
   sudo find "$cache_dir/home" ! -user runner -exec chown -h runner: {} +
   echo "cache: at end: $(df -h --output=used,size "$cache_dir" | tail -n 1 | xargs) (used, size)"
   sync
-  # Deleted files stay readable on the disk itself until their blocks are
-  # trimmed, and would be copied for every Runner.
-  if ! sudo fstrim "$cache_dir"; then echo 'cache: could not erase deleted files'; return; fi
   cache_mounts=("$cache_dir" "${cache_mounts[@]}")
   for ((n=${#cache_mounts[@]}-1; n>=0; n--)); do
     m=${cache_mounts[n]}
     for ((i=0; i<10; i++)); do sudo umount -R "$m" 2>/dev/null && break; cache_stop_users; sleep 1; done
     if ((i == 10)); then echo "cache: could not unmount $m"; sudo umount -R "$m"; return; fi
   done
-  echo 'cache: disk unmounted'
+  echo 'cache: disk ready' # guest.DiskReady
 }
 # The JIT config arrives on stdin only. It is never echoed, never in argv of
 # the host->VM exec, and unset as soon as run.sh has it.
