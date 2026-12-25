@@ -4,7 +4,7 @@
 #   job.sh tools <n> <seconds> <sha> <ref>     checkout and every tool, n is 1 or 2
 #   job.sh checkout <n> <mark or -> <reused true|false> <sha> <ref> [<input>=<value> ...]
 #                                              actions/checkout only
-#   job.sh trim <write|check|time> <id>        is what a job deletes gone from the disk?
+#   job.sh trim <write|check> <id>             is what a job deletes gone from the disk?
 #   job.sh own-files <n>                       the image has its own ~/.m2 and package lists
 #   job.sh rules <case> <add>                  look for files of earlier jobs, add one
 #   job.sh noop
@@ -112,7 +112,7 @@ do_post-steps() { /opt/probe/action.py post; }
 # memory, not its code.
 do_rust-toolchain() {
   local log=$RUNNER_TEMP/rust.log had
-  had=$(ls "$HOME/.rustup/toolchains" 2>/dev/null | xargs)
+  had=$(compgen -G "$HOME/.rustup/toolchains/*" | xargs -r basename -a | xargs || true)
   echo "@rust job=$n rustup_on_path=$(command -v rustup >/dev/null && echo true || echo false) settings_toml=$([ -e "$HOME/.rustup/settings.toml" ] && echo true || echo false) toolchains=$(q "$had")"
   if ! command -v rustup >/dev/null; then
     curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --default-toolchain none -y
@@ -176,7 +176,7 @@ do_checkout() {
 # Tags a job makes, one with the name of a tag on GitHub, and packed and loose ones.
 do_make-tags() {
   local t; cd "$GITHUB_WORKSPACE"
-  t=$(git ls-remote --tags --refs origin | head -n 1 | sed 's#.*refs/tags/##')
+  t=$(git ls-remote --tags --refs origin | sed -n '1s#.*refs/tags/##p')
   git tag -f "${t:-probe-other}"; git tag probe-packed; git pack-refs --all; git tag probe-loose
   git -c user.name=probe -c user.email=probe@localhost tag -a -m probe probe-annotated
   echo "@git job=$n when=tags-made tags=$(q "$(git tag | xargs)") as_on_github=$(q "$t")"
@@ -240,7 +240,7 @@ marks=$HOME/.npm/probe # files with a checksum, for later Runners to find
 add_mark() { mkdir -p "$marks/$1"; head -c "$2" /dev/urandom >"$marks/$1/data"; (cd "$marks/$1"; sha256sum data >sum); }
 see_marks() {
   local m sees=''
-  for m in base pull_request survivor drain sparse filter tags full trim; do
+  for m in base pull_request survivor stuck drain sparse filter tags full trim; do
     [ ! -d "$marks/$m" ] || sees+="$m=$(cd "$marks/$m" && sha256sum --quiet -c sum >/dev/null 2>&1 && echo intact || echo damaged),"
   done
   [ ! -e "$tc/probe-root-only" ] || sees+="root-only-readable=$([ -r "$tc/probe-root-only" ] && echo true || echo false),"
@@ -310,15 +310,10 @@ disk() { # a node for the cache disk, whatever /dev has
   [ -b $d ] || sudo mknod $d b "${mm%:*}" "${mm#*:}"
   echo $d
 }
-scan_disk() { # <when>
-  local d; d=$(disk)
-  trim scan "$trim_id" "$d" "$cache" | sed "s/^/@trim when=$1 where=/"
-}
-do_trim-disk() {
-  local s f out=''; s=/sys/dev/block/$(findmnt -nro MAJ:MIN --mountpoint "$cache" | head -n 1)
-  [ -d "$s/queue" ] || s=$s/..
-  for f in discard_granularity discard_max_bytes discard_max_hw_bytes logical_block_size; do out+=" $f=$(cat "$s/queue/$f" 2>/dev/null || echo none)"; done
-  echo "@trim when=start source=$(findmnt -nro SOURCE --mountpoint "$cache" | head -n 1)$out options=$(q "$(findmnt -nro OPTIONS --mountpoint "$cache" | head -n 1)")"
+scan_disk() { # <when> <what is expected of the disk itself>
+  local out=$RUNNER_TEMP/scan
+  trim scan "$trim_id" "$(disk)" "$cache" | tee "$out" | sed "s/^/@trim when=$1 where=/"
+  expect "markers_on_the_disk_$1" "$(sed -n 's/^device .*\(deleted=.*\)/\1/p' "$out")" "$2" | sed 's/^@probe /@/'
 }
 do_trim-write() {
   local c=probe-trim i
@@ -333,19 +328,15 @@ do_trim-write() {
   echo "@trim when=written env=$(docker inspect $c | grep -cF "$(trim text "$trim_id" env)" || true) log=$(docker logs $c 2>&1 | grep -cF "$(trim text "$trim_id" log)" || true)" \
     "volume=$(docker exec $c cat /data/v | wc -l) layer=$(docker exec $c cat /layer | wc -l) driver=$(docker info -f '{{.Driver}}')"
   sync
-  scan_disk before-the-delete # the control: the scan finds what is there
+  # The control: the scan finds what is there.
+  scan_disk before-the-delete 'deleted=some kept=some not_found=none'
   /opt/probe/trim.py delete "$HOME/.npm/probe-trim"
 }
-do_trim-scan() { scan_disk next-runner; }
+do_trim-scan() { scan_disk next-runner 'deleted=0 kept=some not_found=env,log,volume,layer,file,small'; }
 do_churn() { # adds and deletes 500 MiB, and keeps 5
   head -c 500M /dev/urandom >"$HOME/.npm/probe-churn"; sync
   rm "$HOME/.npm/probe-churn"
-  [ "$n" != check ] || add_mark trim 5M
-}
-do_fstrim() {
-  local t0 rc=0 out; sync; t0=$(ms)
-  out=$(sudo fstrim -v "$cache" 2>&1) || rc=$?
-  echo "@trim when=by-hand after=500-MiB-deleted status=$rc s=$(sec $(($(ms) - t0))) output=$(q "$out")"
+  add_mark trim 5M
 }
 # What jobs do with Docker: build, volumes, healthchecks, compose. Everything is
 # left running for the prelude.
@@ -354,6 +345,8 @@ do_docker-use() {
   images=$(docker images -q | wc -l)
   echo "@docker job=$n when=start containers=$(docker ps -aq | wc -l) volumes=$(docker volume ls -q | wc -l) images=$images" \
     "dockerd_errors=$(grep -cE 'level=(error|fatal)' /tmp/dockerd.log || true) first=$(q "$(grep -m1 -E 'level=(error|fatal)' /tmp/dockerd.log || true)")"
+  # First, as in most jobs: BuildKit's key for the build depends on it.
+  docker image inspect alpine:3.22 >/dev/null 2>&1 || docker pull -q alpine:3.22
   docker build --progress=plain -t probe:built "$src/docker" 2>&1 | tee "$RUNNER_TEMP/build"
   docker run --rm --network none probe:built git --version
   c=$(docker run -d -v probe-data:/data --health-cmd 'test -e /data/ok' --health-interval 1s --health-retries 30 alpine:3.22 sh -c 'sleep 2; touch /data/ok; sleep 9999')
@@ -377,16 +370,12 @@ job_trim() {
   see_marks
   case $n in
     write)
-      run trim-disk "$cache" 10
       run docker-use /var/lib/docker 120
       run trim-write "$HOME/.npm" 90 ;;
     check) # before anything else writes to the disk
       run trim-scan "$cache" 60
       run docker-use /var/lib/docker 90
       run churn "$HOME/.npm" 60 ;;
-    time)
-      run churn "$HOME/.npm" 60
-      run fstrim "$cache" 60 ;;
   esac
 }
 
@@ -409,6 +398,10 @@ job_rules() {
     survivor) # sudo drops RUNNER_TRACKING_ID and the process is root's: the real runner leaves it
       sudo bash -c "exec >/dev/null 2>&1 <'$marks/$n/data'; cd '$marks'; exec sleep 900" &
       sleep 1 ;;
+    stuck) # not even root can delete this, so the cleanup cannot finish
+      sudo mkdir /var/lib/docker/probe-stuck; echo x | sudo tee /var/lib/docker/probe-stuck/file >/dev/null
+      sudo chattr +i /var/lib/docker/probe-stuck/file || true
+      echo "@probe stuck job=$n immutable=$(sudo rm -f /var/lib/docker/probe-stuck/file 2>/dev/null && echo false || echo true)" ;;
   esac
 }
 

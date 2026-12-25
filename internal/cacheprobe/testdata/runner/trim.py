@@ -68,8 +68,11 @@ def scan(mark_id, paths):
             for offset, place in find(path, pattern):
                 n[place] += 1
                 first.setdefault(place, offset)
+            gone = PLACES[:-1]
             print("device", " ".join(f"{p}={n[p]}" for p in PLACES), "blocks=" + ",".join(
-                f"{p}:{in_use(path, o)}@{o}" for p, o in first.items()))
+                f"{p}:{in_use(path, o)}@{o}" for p, o in first.items()),
+                f"deleted={'some' if any(n[p] for p in gone) else 0} kept={'some' if n['kept'] else 0}",
+                f"not_found={','.join(p for p in PLACES if not n[p]) or 'none'}")
             continue
         shown = 0
         for root, dirs, files in os.walk(path):

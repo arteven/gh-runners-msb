@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -196,7 +197,7 @@ type job struct {
 	// Promises of the prototype; empty is not checked.
 	sees    string // the markers the job finds
 	verdict string // part of the Pool's save line
-	stopped bool   // a process it left behind is stopped and the disk unmounted
+	stopped bool   // a process it left behind is stopped and the disk is ready
 	own     string // the folders that are not cached because the image has its own
 }
 
@@ -290,7 +291,7 @@ type runner struct {
 	at         map[string]time.Time
 	lease      string // the Pool's line about the copy
 	verdict    string // the Pool's line about the save
-	unmount    string // the prelude's line
+	disk       string // the guest's last line about the disk: ready, or why not
 	stopped    int    // processes the prelude stopped
 	own        []string
 	sees       string
@@ -392,23 +393,19 @@ func (w *watch) read(r *runner, now time.Time) {
 			mark("finished")
 		case fromPool && strings.HasPrefix(msg, "cache: "):
 			r.verdict = strings.TrimPrefix(msg, "cache: ")
-		case strings.HasPrefix(msg, "fstrim: "): // its error
-			say("trim", "scenario="+w.sc.name+" "+kv("when", "before-the-save", "error", msg))
 		case strings.HasPrefix(msg, "cache: "):
 			plain(w.sc.name, msg)
 			if folder, ok := strings.CutSuffix(msg, " is not cached: the Runner image has its own"); ok {
 				r.own = append(r.own, strings.TrimPrefix(folder, "cache: "))
 			}
-			if strings.HasPrefix(msg, "cache: at end: ") {
-				mark("trimming") // sync, fstrim and the unmount come next
-			}
 			if strings.HasPrefix(msg, "cache: stopped process") {
 				r.stopped++
 			}
-			if strings.Contains(msg, "unmount") || strings.Contains(msg, "did not stop") ||
-				strings.Contains(msg, "could not erase") || strings.Contains(msg, "could not remove") {
-				mark("unmounted")
-				r.unmount = strings.TrimPrefix(msg, "cache: ")
+			// The other lines after JobOver with "not" are why the disk is not ready.
+			if msg == guest.DiskReady || !r.at["job-over"].IsZero() && !strings.HasSuffix(msg, " .git") &&
+				(strings.HasPrefix(msg, "cache: could not ") || strings.Contains(msg, "did not stop")) {
+				mark("cleaned")
+				r.disk = strings.TrimPrefix(msg, "cache: ")
 			}
 		case strings.HasPrefix(msg, "  ") && r.slot != "0": // a failed step's output
 			plain(w.sc.name, strings.TrimSpace(msg))
@@ -586,15 +583,15 @@ func (w *watch) report(jobs []*runner) {
 			"start_s", r.between("seen", "listening"), "copy_s", r.between("seen", "lease"), "create_s", r.between(either(r, "lease", "seen"), "started"),
 			"docker_s", r.between("started", "docker"), "job_s", r.between("listening", "done"),
 			// End: guest's cleanup, then copy-out, destroy and save.
-			"guest_cleanup_s", r.between("done", "unmounted"), "sync_fstrim_unmount_s", r.between("trimming", "unmounted"), "end_s", r.between("done", "finished"),
-			"stopped_processes", r.stopped, "replaced_without_result", r.replaced, "unmount", r.unmount, "copy", lease, "verdict", r.verdict))
+			"guest_cleanup_s", r.between("done", "cleaned"), "end_s", r.between("done", "finished"),
+			"stopped_processes", r.stopped, "replaced_without_result", r.replaced, "disk", r.disk, "copy", lease, "verdict", r.verdict))
 		j := w.sc.jobs[k]
 		if j.sees != "" {
 			say("expect", kv("scenario", w.sc.name, "job", k+1, "sees", r.sees, "want", j.sees, "ok", r.sees == j.sees))
 		}
 		if j.stopped {
-			say("expect", kv("scenario", w.sc.name, "job", k+1, "stopped_processes", r.stopped, "unmount", r.unmount, "want", "at least one stopped, disk unmounted",
-				"ok", r.stopped > 0 && r.unmount == "disk unmounted"))
+			say("expect", kv("scenario", w.sc.name, "job", k+1, "stopped_processes", r.stopped, "disk", r.disk, "want", "at least one stopped, disk ready",
+				"ok", r.stopped > 0 && "cache: "+r.disk == guest.DiskReady))
 		}
 		if j.own != "" {
 			got := strings.Join(r.own, ",")
@@ -712,12 +709,9 @@ func findMarkers(path, id string) (map[string]int, map[string]int64, error) {
 	}
 }
 
-// savedImage reports the size and the markers of the saved cache disk in dir.
-func savedImage(t *testing.T, dir, when, id string) {
-	fail := func(err error) {
-		say("trim", kv("scenario", "trim", "where", "host", "when", when, "failed", "probe-broken", "error", err))
-		t.Error(err)
-	}
+// current is the saved image in cache directory dir and its used bytes. It is
+// "" when nothing was saved: a valid answer, and that job's verdict says why.
+func current(t *testing.T, name, dir string) (path string, used int64) {
 	var meta struct {
 		Version int64 `json:"version"`
 		Empty   bool  `json:"empty"`
@@ -727,16 +721,54 @@ func savedImage(t *testing.T, dir, when, id string) {
 	if err == nil {
 		err = json.Unmarshal(b, &meta)
 	}
+	switch {
+	case err != nil:
+		say("image", kv("scenario", name, "failed", "probe-broken", "error", err))
+		t.Error(err)
+	case meta.Empty:
+		say("expect", kv("scenario", name, "where", "host", "what", "a saved image", "version", meta.Version, "ok", false))
+	default:
+		return filepath.Join(dir, fmt.Sprintf("v%d.img", meta.Version)), meta.Used
+	}
+	return "", 0
+}
+
+// fsck checks the saved image in dir, which lost its free blocks to
+// cachedisk's eraseFree, without changing it.
+func fsck(t *testing.T, name, dir string) {
+	path, _ := current(t, name, dir)
+	if path == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	begin := time.Now()
+	out, err := exec.CommandContext(ctx, "e2fsck", "-fn", path).CombinedOutput()
+	if _, exited := errors.AsType[*exec.ExitError](err); ctx.Err() != nil || err != nil && !exited {
+		say("fsck", kv("scenario", name, "failed", "probe-broken", "error", errors.Join(err, ctx.Err())))
+		t.Errorf("e2fsck: %v", err)
+		return
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if err != nil {
-		fail(err)
+		for _, l := range lines[:min(len(lines), 25)] {
+			plain(name, l)
+		}
+	}
+	say("expect", kv("scenario", name, "where", "host", "what", "e2fsck -fn", "image", filepath.Base(path), "s", time.Since(begin),
+		"exit", fmt.Sprint(err), "last_line", lines[len(lines)-1], "ok", err == nil))
+}
+
+// savedImage reports the size and the markers of the saved cache disk in dir.
+func savedImage(t *testing.T, dir, when, id string) {
+	fail := func(err error) {
+		say("trim", kv("scenario", "trim", "where", "host", "when", when, "failed", "probe-broken", "error", err))
+		t.Error(err)
+	}
+	path, used := current(t, "trim", dir)
+	if path == "" {
 		return
 	}
-	if meta.Empty {
-		// A valid answer: the Runner's copy was not saved; its verdict says why.
-		say("expect", kv("scenario", "trim", "where", "host", "when", when, "what", "a saved image to search", "version", meta.Version, "ok", false))
-		return
-	}
-	path := filepath.Join(dir, fmt.Sprintf("v%d.img", meta.Version))
 	var st syscall.Stat_t
 	if err := syscall.Stat(path, &st); err != nil {
 		fail(err)
@@ -749,7 +781,7 @@ func savedImage(t *testing.T, dir, when, id string) {
 		return
 	}
 	out := []any{"scenario", "trim", "where", "host", "when", when, "image", filepath.Base(path),
-		"allocated_mib", st.Blocks * 512 >> 20, "used_mib", meta.Used >> 20, "size_mib", st.Size >> 20, "scan_s", time.Since(begin)}
+		"allocated_mib", st.Blocks * 512 >> 20, "used_mib", used >> 20, "size_mib", st.Size >> 20, "scan_s", time.Since(begin)}
 	deleted := 0
 	for _, p := range places {
 		out = append(out, p, n[p])
@@ -763,6 +795,8 @@ func savedImage(t *testing.T, dir, when, id string) {
 	say("trim", kv(out...))
 	say("expect", kv("scenario", "trim", "where", "host", "when", when, "deleted_markers", deleted, "want", 0, "ok", deleted == 0))
 	say("expect", kv("scenario", "trim", "where", "host", "when", when, "kept_markers", n["kept"], "want", ">0", "ok", n["kept"] > 0))
+	say("expect", kv("scenario", "trim", "where", "host", "when", when, "what", "allocated <= used + 100 MiB", "allocated_mib", st.Blocks*512>>20,
+		"used_mib", used>>20, "ok", st.Blocks*512 <= used+100<<20))
 }
 
 // ---- the questions ---------------------------------------------------------
@@ -786,9 +820,9 @@ func TestCacheProbe(t *testing.T) {
 	pr.Event, pr.Branch, pr.OnDefaultBranch = "pull_request", "feature", false
 	commit1, commit2 := env("PROBE_SHA_1")+" "+env("PROBE_REF"), env("PROBE_SHA_2")+" "+env("PROBE_REF")
 
-	// Does fstrim work on msb's disk, and is what a job deleted, or its containers
-	// held, gone from the saved image and from the next Runner's disk? Also Docker
-	// on a saved disk. The image is searched while no Pool runs.
+	// Is what a job deleted, or its containers held, gone from the saved image and
+	// from the next Runner's disk, and does the host get the space back? Also
+	// Docker on a saved disk. The image is searched while no Pool runs.
 	t.Run("trim", func(t *testing.T) {
 		cache := &pool.CacheConfig{Dir: dir(t, "trim"), MinGrowth: 1 << 20}
 		random := make([]byte, 8)
@@ -800,20 +834,21 @@ func TestCacheProbe(t *testing.T) {
 		savedImage(t, cache.Dir, "after-the-deletes", id)
 		play(t, scenario{name: "trim-next", slots: 1, sizes: small, cache: cache, limit: 6 * time.Minute, jobs: []job{
 			{args: "trim check " + id, gh: push(), verdict: "saved v"},
-			{args: "trim time " + id, gh: pr, sees: "trim=intact,", verdict: "not saved"},
 		}})
 		savedImage(t, cache.Dir, "after-500-MiB-came-and-went", id)
+		fsck(t, "trim", cache.Dir)
 	})
 
 	// Real actions and every package manager, twice, the second time on a newer
 	// commit. Production's defaults; one Slot and nothing in parallel.
 	t.Run("tools", func(t *testing.T) {
-		play(t, scenario{name: "tools", slots: 1, sizes: big, limit: 18 * time.Minute,
-			cache: &pool.CacheConfig{Dir: dir(t, "tools"), MinGrowth: 10 << 20},
+		cache := &pool.CacheConfig{Dir: dir(t, "tools"), MinGrowth: 10 << 20}
+		play(t, scenario{name: "tools", slots: 1, sizes: big, limit: 18 * time.Minute, cache: cache,
 			jobs: []job{
 				{args: "tools 1 600 " + commit1, gh: push(), verdict: "saved v"},
 				{args: "tools 2 360 " + commit2, gh: push()},
 			}})
+		fsck(t, "tools", cache.Dir)
 	})
 
 	// actions/checkout: partial clones are not kept and not in the way, tags a job
@@ -842,7 +877,8 @@ func TestCacheProbe(t *testing.T) {
 			jobs:  []job{{args: "own-files 1", gh: push(), own: own, verdict: "saved v"}, {args: "own-files 2", gh: push(), own: own}}})
 	})
 
-	// Who may write the cache, a root process that outlives its job, and a Drain
+	// Who may write the cache, a root process that outlives its job, a cleanup that
+	// cannot finish, and a Drain
 	// that starts while the disk is being prepared; the last Pool looks at what
 	// that one saved.
 	t.Run("rules", func(t *testing.T) {
@@ -853,6 +889,8 @@ func TestCacheProbe(t *testing.T) {
 			{args: "rules base base", gh: push(), sees: "nothing", verdict: "saved v"},
 			{args: "rules pull_request pull_request", gh: pr, sees: base + root, verdict: "not saved: the event is not"},
 			{args: "rules survivor survivor", gh: push(), sees: base + root, verdict: "saved v", stopped: true},
+			// Trusted, and adds enough, but its cleanup cannot finish.
+			{args: "rules stuck stuck", gh: push(), sees: base + "survivor=intact," + root, verdict: "not saved: the disk could not be prepared"},
 			{args: "rules after-survivor -", gh: push(), sees: base + "survivor=intact," + root, verdict: "not saved: grew less"},
 		}})
 		play(t, scenario{name: "drain", slots: 1, sizes: small, cache: cache, limit: 3 * time.Minute, drain: true, jobs: []job{
