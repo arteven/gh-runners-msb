@@ -22,6 +22,8 @@ func TestCheckGitHub(t *testing.T) {
 		"not admin, public, flag": {fake: &githubtest.Fake{NotAdmin: true, Public: true}, public: publicAllow, want: "admin of o/r"},
 		"public without the flag": {fake: &githubtest.Fake{Public: true}, want: "--allow-public-repo"},
 		"public with the flag":    {fake: &githubtest.Fake{Public: true}, public: publicAllow},
+		"public with --cache":     {fake: &githubtest.Fake{Public: true}, public: publicNoCache, want: "--cache is refused"},
+		"private with --cache":    {fake: &githubtest.Fake{}, public: publicNoCache},
 		"public, skipped":         {fake: &githubtest.Fake{Public: true}, public: publicSkip},
 		"not admin, public, skip": {fake: &githubtest.Fake{NotAdmin: true, Public: true}, public: publicSkip, want: "admin of o/r"},
 		"no token":                {fake: &githubtest.Fake{RepoInfoErr: fmt.Errorf("x: %w", github.ErrNoToken)}, want: "gh auth login"},

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/arteven/gh-runners-msb/internal/github"
 )
@@ -26,6 +27,8 @@ type Fake struct {
 	NotAdmin    bool
 	Public      bool
 	RepoInfoErr error
+	// Jobs is what RunnerJob answers, by Runner ID; others are not found.
+	Jobs map[int64]github.Job
 
 	mu      sync.Mutex
 	nextID  int64
@@ -75,6 +78,15 @@ func (f *Fake) RepoInfo(context.Context) (github.RepoInfo, error) {
 		return github.RepoInfo{}, f.RepoInfoErr
 	}
 	return github.RepoInfo{Admin: !f.NotAdmin, Public: f.Public}, nil
+}
+
+func (f *Fake) RunnerJob(_ context.Context, _ string, id int64, _ time.Time) (github.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if j, ok := f.Jobs[id]; ok {
+		return j, nil
+	}
+	return github.Job{}, github.ErrJobNotFound
 }
 
 // SetBusy makes DeleteRunner return ErrBusy for id while busy is true.

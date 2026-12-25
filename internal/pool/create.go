@@ -7,6 +7,7 @@ import (
 
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 
+	"github.com/arteven/gh-runners-msb/internal/cachedisk"
 	"github.com/arteven/gh-runners-msb/internal/identity"
 	"github.com/arteven/gh-runners-msb/internal/runlog"
 )
@@ -31,8 +32,13 @@ type created struct {
 // create makes the sandbox name in the background and waits for it for at most
 // createWait, or until ctx ends. abandoned is true when it stopped waiting: the
 // create goes on, and settle destroys whatever it leaves once it returns. The
-// settle goroutine then owns rd and closes it, so the caller must not.
-func (p *runner) create(ctx context.Context, l *runnerLog, rd *runlog.Runner, name string) (sb *microsandbox.Sandbox, abandoned bool, err error) {
+// settle goroutine then owns rd and lease (nil without a cache) and closes and
+// releases them, so the caller must not.
+func (p *runner) create(ctx context.Context, l *runnerLog, rd *runlog.Runner, lease *cachedisk.Lease, name string) (sb *microsandbox.Sandbox, abandoned bool, err error) {
+	s := p.spec
+	if lease != nil {
+		s.CacheImage = lease.Path
+	}
 	// Unbuffered on purpose: once the Slot closes abandon it never receives
 	// again, so the goroutine is certain to take the settle branch. No race, no
 	// mutex.
@@ -40,11 +46,12 @@ func (p *runner) create(ctx context.Context, l *runnerLog, rd *runlog.Runner, na
 	abandon := make(chan struct{})
 	p.bg.Go(func() {
 		// Never cancel a create: superradcompany/microsandbox#1687.
-		sb, err := p.cfg.Sandboxes.Create(context.Background(), name, p.spec.Options()...)
+		sb, err := p.cfg.Sandboxes.Create(context.Background(), name, s.Options()...)
 		select {
 		case res <- created{sb, err}:
 		case <-abandon:
 			p.settle(l, rd, name, sb, err)
+			releaseCache(l, lease)
 		}
 	})
 

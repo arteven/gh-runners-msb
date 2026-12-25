@@ -6,7 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/arteven/gh-runners-msb/internal/msbprofile"
+	"github.com/arteven/gh-runners-msb/internal/pool"
 	"github.com/arteven/gh-runners-msb/internal/spec"
 )
 
@@ -130,5 +133,57 @@ func TestPoolStopped(t *testing.T) {
 	err := poolStopped(cause)
 	if err == nil || err.Error() != "Pool stopped: self-test failed" || !errors.Is(err, cause) {
 		t.Errorf("poolStopped(err) = %v, want a wrapped %q", err, "Pool stopped: self-test failed")
+	}
+}
+
+func TestParseCache(t *testing.T) {
+	if c, err := parseCache(false, "nonsense", -1); c != nil || err != nil {
+		t.Errorf("off = %+v, %v; want nothing", c, err)
+	}
+	f := newUpCmd().Flags()
+	if on, _ := f.GetBool("cache"); on {
+		t.Error("--cache must be off by default")
+	}
+	growth, _ := f.GetString("cache-min-growth")
+	gap, _ := f.GetDuration("cache-save-gap")
+	c, err := parseCache(true, growth, gap)
+	if err != nil || c.MinGrowth != 100<<20 || c.SaveGap != 30*time.Minute {
+		t.Errorf("defaults = %+v, %v", c, err)
+	}
+	if _, err := parseCache(true, "x", gap); err == nil || !strings.Contains(err.Error(), "--cache-min-growth") {
+		t.Errorf("bad growth: %v", err)
+	}
+	if _, err := parseCache(true, growth, -time.Second); err == nil || !strings.Contains(err.Error(), "--cache-save-gap") {
+		t.Errorf("negative gap: %v", err)
+	}
+}
+
+func TestPlaceCache(t *testing.T) {
+	remote := msbprofile.Backend{Kind: msbprofile.Remote, Source: msbprofile.SourceSaved, Profile: "work", URL: msbprofile.DefaultURL}
+	if err := placeCache(nil, remote, "abc"); err != nil {
+		t.Errorf("without --cache: %v", err)
+	}
+	if err := placeCache(&pool.CacheConfig{}, remote, "abc"); err == nil || !strings.Contains(err.Error(), "--cache works on the local Backend only") {
+		t.Errorf("remote: %v", err)
+	}
+	c := &pool.CacheConfig{}
+	if err := placeCache(c, msbprofile.Backend{Kind: msbprofile.Local}, "abc"); err != nil || c.Dir != filepath.Join(userCache(t), "gh-runners-msb", "cache", "abc") {
+		t.Errorf("local: %q, %v", c.Dir, err)
+	}
+}
+
+func TestPublicRule(t *testing.T) {
+	for _, tc := range []struct {
+		o    upOptions
+		want publicRule
+	}{
+		{upOptions{}, publicRefuse},
+		{upOptions{allowPublic: true}, publicAllow},
+		{upOptions{cache: &pool.CacheConfig{}}, publicNoCache},
+		{upOptions{cache: &pool.CacheConfig{}, allowPublic: true}, publicNoCache},
+	} {
+		if got := publicRuleFor(tc.o); got != tc.want {
+			t.Errorf("cache %v, allowPublic %v: rule = %d, want %d", tc.o.cache != nil, tc.o.allowPublic, got, tc.want)
+		}
 	}
 }

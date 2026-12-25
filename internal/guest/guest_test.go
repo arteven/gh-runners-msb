@@ -1,9 +1,11 @@
 package guest
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -96,5 +98,52 @@ func TestScriptArgsPassTheLoopSizeAsAPositionalArgument(t *testing.T) {
 	}
 	if got := scriptArgs("body", 0); got[3] != "0" {
 		t.Errorf("local size = %q, want 0", got[3])
+	}
+}
+
+// A failing cleanup of the prototype cache must not turn a finished job into a
+// failed Runner. Runs the real script with stand-ins for docker, sudo and run.sh.
+func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	for _, want := range []int{0, 3} {
+		dir := t.TempDir()
+		for name, body := range map[string]string{
+			"docker": `[ "$1" = info ]`, // everything but `docker info` fails
+			"sudo": `case "$1" in dockerd) exec sleep 60 ;; kill) shift; kill "$@" ;;
+				mount) echo "$4" >>` + dir + `/mounts ;; umount) echo "$3" >>` + dir + `/umounts ;; esac`,
+			"df":     "echo 1 2",
+			"run.sh": fmt.Sprintf("exit %d", want),
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/bash\n"+body+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Keep the script inside dir.
+		script := strings.NewReplacer("/tmp/dockerd.log", dir+"/dockerd.log", "/home/runner", dir).Replace(runnerScript)
+		cmd := exec.Command(bash, "-c", script, "gh-runners-msb", "0", dir+"/cache")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		cmd.Stdin = strings.NewReader("jit\n")
+		out, _ := cmd.CombinedOutput()
+		if got := cmd.ProcessState.ExitCode(); got != want {
+			t.Errorf("exit status = %d, want %d\n%s", got, want, out)
+		}
+		if !strings.Contains(string(out), "cache: disk unmounted") {
+			t.Errorf("cleanup did not finish:\n%s", out)
+		}
+		// A folder left mounted keeps the disk busy, and it is then never saved.
+		lines := func(name string) []string {
+			b, _ := os.ReadFile(filepath.Join(dir, name))
+			return strings.Fields(string(b))
+		}
+		mounts := append([]string{dir + "/cache"}, lines("mounts")...)
+		umounts := lines("umounts")
+		slices.Reverse(umounts)
+		if len(mounts) < 10 || !slices.Equal(mounts, umounts) {
+			t.Errorf("mounted %q\nunmounted, last first: %q", mounts, umounts)
+		}
 	}
 }

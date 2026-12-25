@@ -14,7 +14,8 @@ import (
 type activeRunner struct {
 	id      int64
 	cancel  context.CancelFunc // ends the guest script
-	deleted bool               // the sweep already deregistered it
+	deleted bool               // a sweep already deregistered it
+	cache   int64              // version its cache copy is based on, or noCache
 }
 
 // registry is the Runners a Drain has to look at, and whether one has started.
@@ -24,26 +25,39 @@ type registry struct {
 	mu       sync.Mutex
 	active   map[int]*activeRunner
 	draining bool
+	// cacheVersion is the current cache (up --cache): a Runner with a copy of an
+	// older one must not start.
+	cacheVersion int64
 }
 
-// track registers Slot n's running Runner. It returns false when a Drain has
-// already started: the Slot must not run the script. The Runner never started,
-// so it is idle, and the normal destroy and deregister path removes it.
-func (p *runner) track(n int, id int64, cancel context.CancelFunc) bool {
+var (
+	errDraining = errors.New("a Drain has started")
+	errOldCache = errors.New("the cache changed while the Runner was being created")
+)
+
+// track registers Slot n's running Runner; cache is the version of its cache
+// copy, or noCache. It returns an error when a Drain has already started or that
+// version is no longer current: the Slot must not run the script. The Runner
+// never started, so it is idle, and the normal destroy and deregister path
+// removes it.
+func (p *runner) track(n int, id, cache int64, cancel context.CancelFunc) error {
 	p.reg.mu.Lock()
 	defer p.reg.mu.Unlock()
 	if p.reg.draining {
-		return false
+		return errDraining
+	}
+	if cache != noCache && cache < p.reg.cacheVersion {
+		return errOldCache
 	}
 	if p.reg.active == nil {
 		p.reg.active = map[int]*activeRunner{}
 	}
-	p.reg.active[n] = &activeRunner{id: id, cancel: cancel}
-	return true
+	p.reg.active[n] = &activeRunner{id: id, cancel: cancel, cache: cache}
+	return nil
 }
 
 // untrack forgets Slot n's Runner after its script returned. deleted reports
-// that the Drain sweep already deregistered it, so the caller must not.
+// that a sweep already deregistered it, so the caller must not.
 func (p *runner) untrack(n int) (deleted bool) {
 	p.reg.mu.Lock()
 	defer p.reg.mu.Unlock()
