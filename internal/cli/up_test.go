@@ -147,7 +147,7 @@ func TestParseCache(t *testing.T) {
 	growth, _ := f.GetString("cache-min-growth")
 	gap, _ := f.GetDuration("cache-save-gap")
 	c, err := parseCache(true, growth, gap)
-	if err != nil || c.MinGrowth != 100<<20 || c.SaveGap != 30*time.Minute {
+	if err != nil || c.MinGrowth != 10<<20 || c.SaveGap != 30*time.Minute {
 		t.Errorf("defaults = %+v, %v", c, err)
 	}
 	if _, err := parseCache(true, "x", gap); err == nil || !strings.Contains(err.Error(), "--cache-min-growth") {
@@ -172,18 +172,22 @@ func TestPlaceCache(t *testing.T) {
 	}
 }
 
-func TestCacheRaisesTheDefaultSizes(t *testing.T) {
-	for args, want := range map[string]string{
-		"--cache --disk 5G":                  "--docker-disk (10G) must be smaller than --disk (5G)",
-		"--cache --docker-disk 20G":          "--docker-disk (20G) must be smaller than --disk (14G)",
-		"--docker-disk 6G":                   "--docker-disk (6G) must be smaller than --disk (5G)",
-		"--cache --disk 5G --docker-disk 5G": "--docker-disk (5G) must be smaller than --disk (5G)",
+func TestCacheSizes(t *testing.T) {
+	for _, tc := range []struct {
+		disk, docker           string
+		diskGiven, dockerGiven bool
+		wantDisk, wantDocker   string
+	}{
+		{"5G", "2G", false, false, "14G", "10G"},
+		{"5G", "20G", false, true, "24576M", "20G"},
+		{"8G", "2G", true, false, "8G", "4096M"},
+		{"5G", "2G", true, false, "5G", "2G"},
+		{"5G", "3G", true, true, "5G", "3G"},
+		{"x", "2G", true, false, "x", "2G"}, // parseSizes refuses it
 	} {
-		cmd := newUpCmd()
-		cmd.SilenceErrors, cmd.SilenceUsage = true, true
-		cmd.SetArgs(append([]string{"-R", "o/r"}, strings.Fields(args)...))
-		if err := cmd.Execute(); err == nil || err.Error() != want {
-			t.Errorf("%s: err = %v, want %q", args, err, want)
+		disk, docker := cacheSizes(tc.disk, tc.docker, tc.diskGiven, tc.dockerGiven)
+		if disk != tc.wantDisk || docker != tc.wantDocker {
+			t.Errorf("%+v: got %s, %s", tc, disk, docker)
 		}
 	}
 }

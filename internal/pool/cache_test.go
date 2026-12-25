@@ -115,7 +115,7 @@ func setUsed(t *testing.T, path string, used int64) {
 func cacheFixture(t *testing.T, gh github.Port) (*runner, *bytes.Buffer) {
 	t.Helper()
 	out := &bytes.Buffer{}
-	store, err := cachedisk.Open(t.Context(), filepath.Join(t.TempDir(), "c"), 64, time.Now,
+	store, err := cachedisk.Open(t.Context(), filepath.Join(t.TempDir(), "c"), 64, "img", time.Now,
 		func(_ context.Context, p string) error { setUsed(t, p, 1); return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -269,5 +269,27 @@ func TestCacheDiskReplacesTheDockerVolume(t *testing.T) {
 	m, ok := cfg.Volumes[spec.CacheMount]
 	if len(cfg.Volumes) != 1 || !ok || m.Disk != "/c/work/r.img" || m.Format != "raw" || m.Fstype != "ext4" || m.Readonly {
 		t.Errorf("volumes = %+v", cfg.Volumes)
+	}
+}
+
+func TestCacheBlame(t *testing.T) {
+	fail := func(version int64) attempt { return attempt{err: errors.New("x"), cache: version} }
+	type step struct {
+		res   attempt
+		tried bool
+		want  bool
+	}
+	for name, steps := range map[string][]step{
+		"fails only with it":        {{fail(3), true, false}, {attempt{}, false, false}, {fail(3), true, true}},
+		"fails without it too":      {{fail(3), true, false}, {fail(noCache), false, false}, {fail(3), true, false}},
+		"works with it later":       {{fail(3), true, false}, {attempt{}, false, false}, {attempt{}, true, false}, {fail(3), true, false}},
+		"another version meanwhile": {{fail(3), true, false}, {attempt{}, false, false}, {fail(4), true, false}, {attempt{}, false, false}, {fail(4), true, true}},
+	} {
+		b := cacheBlame{failed: noCache}
+		for i, s := range steps {
+			if got := b.after(s.res, s.tried); got != s.want {
+				t.Errorf("%s, step %d: blame = %v, want %v", name, i, got, s.want)
+			}
+		}
 	}
 }

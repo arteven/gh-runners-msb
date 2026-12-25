@@ -57,7 +57,7 @@ type Config struct {
 	// and Run waits for busy ones. A nil channel never drains. Cancelling Run's
 	// context instead is the kill: running jobs are cancelled too.
 	Drain <-chan struct{}
-	// Cache turns on the PROTOTYPE cache disk (see cache.go). Nil: off. Local
+	// Cache turns on the Cache (see cache.go). Nil: off. Local
 	// Backend only.
 	Cache *CacheConfig
 
@@ -349,12 +349,16 @@ func (p *runner) slot(kill, ctx context.Context, n int) {
 	who := fmt.Sprintf("slot %d", n)
 	var b backoff
 	useCache := true
+	blame := cacheBlame{failed: noCache}
 	for ctx.Err() == nil {
 		start := time.Now()
 		res := p.iterate(kill, ctx, n, who, useCache)
 		// A failed Runner that had a cache copy may have failed because of it:
 		// the next one goes without, and the one after tries the cache again.
-		useCache = res.err == nil || !res.cached
+		if blame.after(res, useCache) {
+			p.dropCache(who, res.cache)
+		}
+		useCache = res.err == nil || res.cache == noCache
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -377,8 +381,9 @@ type attempt struct {
 	err  error
 	dir  string   // the Runner's log directory; empty if none was made
 	tail []string // the last lines of its host.log
-	// cached is whether the Runner had a copy of the prototype cache.
-	cached bool
+	// cache is, for a failure, the version of the Runner's copy of the Cache, or
+	// noCache.
+	cache int64
 }
 
 // reportFailure prints one line for a failed Runner, with the reason and its
@@ -400,7 +405,7 @@ func (p *runner) reportFailure(who string, res attempt, delay time.Duration, fir
 // iterate is one Runner's life: create, register, run, copy out diagnostics,
 // destroy, deregister. ctx ends on a Drain and abandons the create and skips
 // the JIT; kill ends the running job.
-// useCache is whether to try the prototype cache, when the Pool has one.
+// useCache is whether to try the Cache, when the Pool has one.
 func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache bool) attempt {
 	name := p.cfg.Identity.RunnerName(n)
 
@@ -408,13 +413,13 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache 
 	// made nothing has been created yet, and the Slot retries.
 	rd, err := p.logs.Runner(name)
 	if err != nil {
-		return attempt{err: fmt.Errorf("log directory for %s: %w", name, err)}
+		return attempt{err: fmt.Errorf("log directory for %s: %w", name, err), cache: noCache}
 	}
 	// rd is closed, and the cache copy deleted, here unless an abandoned create
 	// took them over (see create).
-	closeRd := true
+	owned := true
 	defer func() {
-		if closeRd {
+		if owned {
 			rd.Close()
 		}
 	}()
@@ -427,17 +432,21 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache 
 		lease = p.leaseCache(l, name)
 	}
 	defer func() {
-		if closeRd {
+		if owned {
 			releaseCache(l, lease)
 		}
 	}()
 	fail := func(err error) attempt {
-		return attempt{err: err, dir: rd.Dir, tail: logs.Lines(), cached: lease != nil}
+		version := int64(noCache)
+		if lease != nil {
+			version = lease.Base.Version
+		}
+		return attempt{err: err, dir: rd.Dir, tail: logs.Lines(), cache: version}
 	}
 
 	sb, abandoned, err := p.create(ctx, l, rd, lease, name)
 	if abandoned {
-		closeRd = false
+		owned = false
 		if ctx.Err() != nil {
 			return attempt{}
 		}
@@ -479,12 +488,12 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache 
 			// A Drain that began meanwhile skips the run: the Runner never
 			// started, so the normal cleanup below removes it.
 			err := p.track(n, runnerID, cacheVersion, cancelRun)
-			oldCache = err == errOldCache
+			oldCache = errors.Is(err, errOldCache)
 			if err == nil {
 				ran = true
 				l.info("runner %s started", name)
 				began = time.Now()
-				out := &lineWatch{w: l.host, line: guest.JobOver, seen: func() { p.finishing(n) }}
+				out := &lineWatch{w: l.host, line: guest.JobOver, seen: func() { p.markFinishing(n) }}
 				code, runErr = guest.Run(runCtx, sb, jit.Encoded, p.dockerLoopMiB(), cacheDir, p.cfg.Repo, out)
 				deleted = p.untrack(n)
 				// Ask before destroy, which erases the evidence. Only for an

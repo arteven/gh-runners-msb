@@ -7,12 +7,13 @@ cache_stop_users() {
     [ "$p" = 1 ] || [ "$p" = $$ ] || ! sudo kill -9 "$p" 2>/dev/null || echo "cache: stopped process $p, which the job left behind"
   done
 }
-# cache_git_save keeps the .git folder of this repository's checkout for
-# cache_git_restore: objects and refs only. Its config, hooks and logs can hold
-# the job's token, and so can those of submodules; other repositories may not be
-# readable to every job of this Pool. So all of that is left out.
+# cache_git_save keeps the history of this repository's checkout for
+# cache_git_restore: objects, the branches of origin and the current commit. Its
+# config, hooks and logs can hold the job's token, and so can those of
+# submodules; tags a job made would be in the way of making them again; other
+# repositories may not be readable to every job of this Pool. All that is left out.
 cache_git_save() {
-  local src name url f new="$cache_dir/git.new"
+  local src name url head new="$cache_dir/git.new" to
   command -v git >/dev/null || return 0
   for src in /home/runner/_work/*/*/.git; do
     name=$(basename "$(dirname "$src")")
@@ -22,29 +23,39 @@ cache_git_save() {
       "https://github.com/${cache_repo,,}" | "https://github.com/${cache_repo,,}.git" | "git@github.com:${cache_repo,,}.git") ;;
       *) continue ;;
     esac
-    # Not complete by itself: a partial clone, or one that borrows objects.
-    ! git config --file "$src/config" --get-regexp '^extensions\.(partialclone|objectformat)$' >/dev/null || continue
-    [ ! -e "$src/objects/info/alternates" ] || continue
-    sudo rm -rf "$new" && sudo mkdir -p "$new/$name" && sudo chown -R runner: "$new" "$src" || return
-    for f in HEAD packed-refs shallow objects refs lfs/objects; do
-      [ ! -e "$src/$f" ] || { mkdir -p "$(dirname "$new/$name/$f")" && cp -a "$src/$f" "$new/$name/$f"; } ||
-        { echo 'cache: could not keep .git'; sudo rm -rf "$new"; return; }
-    done
-    f="$new/$name/config"
-    git config --file "$f" core.repositoryformatversion 0 && git config --file "$f" core.bare false &&
-      git config --file "$f" remote.origin.url "$url" &&
-      git config --file "$f" remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' &&
+    # Not complete by itself (a partial clone, or one that borrows objects), or
+    # in a format that the config below does not name.
+    ! git config --file "$src/config" --get-regexp '^(extensions\.(partialclone|objectformat|refstorage)|remote\..*\.promisor)$' >/dev/null || continue
+    ! compgen -G "$src/objects/pack/*.promisor" >/dev/null && [ ! -e "$src/objects/info/alternates" ] || continue
+    to="$new/$name"
+    sudo rm -rf "$new" && sudo mkdir -p "$to" && sudo chown -R runner: "$new" "$src" || return
+    head=$(git --git-dir="$src" rev-parse --verify --quiet 'HEAD^{commit}') || continue
+    if mkdir "$to/refs" && cp -a "$src/objects" "$to/objects" && echo "$head" >"$to/HEAD" &&
+      { echo '# pack-refs with: sorted'
+        git --git-dir="$src" for-each-ref --format='%(if)%(symref)%(then)%(else)%(objectname) %(refname)%(end)' refs/remotes/origin | sed '/^$/d'; } >"$to/packed-refs" &&
+      { [ ! -e "$src/shallow" ] || cp "$src/shallow" "$to/shallow"; } &&
+      { [ ! -e "$src/lfs/objects" ] || { mkdir "$to/lfs" && cp -a "$src/lfs/objects" "$to/lfs/objects"; }; } &&
+      git config --file "$to/config" core.repositoryformatversion 0 &&
+      git config --file "$to/config" core.bare false &&
+      git config --file "$to/config" remote.origin.url "$url" &&
+      git config --file "$to/config" remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'; then
       sudo rm -rf "$cache_dir/git" && sudo mv "$new" "$cache_dir/git"
+    else
+      echo 'cache: could not keep .git'; sudo rm -rf "$new"
+    fi
     return
   done
 }
 # cache_finish leaves the cache disk consistent and free of service data once
-# the job is over. Best effort: the host checks that the disk was unmounted
-# cleanly before it saves it, so a failure here only costs the save.
+# the job is over. The host checks that the disk was unmounted cleanly before it
+# saves it, so a failure here only costs the save. Whatever could leave a secret
+# on the disk must return before the unmount.
 cache_finish() {
   local i ids m n rustup=/home/runner/.cargo/bin/rustup
-  echo 'cache: job over; cleaning up' # guest.JobOver
+  echo 'cache: job over; preparing the disk' # guest.JobOver
   ids=$(docker ps -aq) && [ -z "$ids" ] || docker rm -f -v $ids >/dev/null
+  # What a container wrote is on the disk until the container is gone.
+  if ! ids=$(docker ps -aq) || [ -n "$ids" ]; then echo 'cache: could not remove the containers'; return; fi
   docker volume prune -af >/dev/null
   docker network prune -f >/dev/null
   sudo kill "$daemon_pid"
@@ -59,10 +70,15 @@ cache_finish() {
   if [ -e "$rustup" ]; then sudo find -L /home/runner/.cargo/bin -mindepth 1 -maxdepth 1 ! -samefile "$rustup" -exec rm -rf {} +
   else sudo find /home/runner/.cargo/bin -mindepth 1 -delete; fi
   sudo find /home/runner/.bun/bin -mindepth 1 ! -name bun ! -name bunx -delete
+  # Not downloads: the default toolchain a job chose, and installed environments.
+  sudo rm -rf /home/runner/.rustup/settings.toml /home/runner/.cache/pypoetry/virtualenvs
   # What a job downloaded with sudo would be unusable to runner in later jobs.
   sudo find "$cache_dir/home" ! -user runner -exec chown -h runner: {} +
   echo "cache: at end: $(df -h --output=used,size "$cache_dir" | tail -n 1 | xargs) (used, size)"
   sync
+  # Deleted files stay readable on the disk itself until their blocks are
+  # trimmed, and would be copied for every Runner.
+  if ! sudo fstrim "$cache_dir"; then echo 'cache: could not erase deleted files'; return; fi
   cache_mounts=("$cache_dir" "${cache_mounts[@]}")
   for ((n=${#cache_mounts[@]}-1; n>=0; n--)); do
     m=${cache_mounts[n]}

@@ -63,12 +63,8 @@ To save flags, use a gh alias; extra arguments are appended:
 			if strings.TrimSpace(label) == "" {
 				return errors.New("--label must not be empty")
 			}
-			// The cache is on --docker-disk, so that needs more room. Given values win.
-			if cache && !cmd.Flags().Changed("disk") {
-				disk = cacheDisk
-			}
-			if cache && !cmd.Flags().Changed("docker-disk") {
-				dockerDisk = cacheDockerDisk
+			if cache {
+				disk, dockerDisk = cacheSizes(disk, dockerDisk, cmd.Flags().Changed("disk"), cmd.Flags().Changed("docker-disk"))
 			}
 			sizes, err := parseSizes(cpus, memory, disk, dockerDisk)
 			if err != nil {
@@ -97,19 +93,40 @@ To save flags, use a gh alias; extra arguments are appended:
 	f.StringVar(&memory, "memory", "4G", "memory per runner (e.g. 4G, 512MiB)")
 	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share; "+cacheDisk+" with --cache")
 	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk; "+cacheDockerDisk+" with --cache")
-	f.BoolVar(&cache, "cache", false, "EXPERIMENTAL prototype, local Backend only: start runners with the Docker data, packages, toolchains and git history that earlier default-branch jobs downloaded (stored on --docker-disk); refused on public repositories")
-	f.StringVar(&cacheGrowth, "cache-min-growth", "100M", "with --cache: save only after a job that added at least this much")
+	f.BoolVar(&cache, "cache", false, "EXPERIMENTAL, local Backend only: start runners with the Docker data, packages, toolchains and git history that earlier default-branch jobs downloaded (stored on --docker-disk); refused on public repositories")
+	f.StringVar(&cacheGrowth, "cache-min-growth", "10M", "with --cache: save only after a job that added at least this much")
 	f.DurationVar(&cacheGap, "cache-save-gap", 30*time.Minute, "with --cache: least time between two saves")
 	return cmd
 }
 
-// Default --disk and --docker-disk with --cache.
+// Default --disk and --docker-disk with --cache, and the difference that is kept
+// between them when only one is given.
 const (
-	cacheDisk       = "14G"
-	cacheDockerDisk = "10G"
+	cacheDisk         = "14G"
+	cacheDockerDisk   = "10G"
+	cacheWorkspaceMiB = 4 << 10
 )
 
-// parseCache turns the prototype cache flags into a CacheConfig without its
+// cacheSizes is --disk and --docker-disk with --cache, which needs more room on
+// the docker disk. A given value stays, and the other one follows it.
+func cacheSizes(disk, dockerDisk string, diskGiven, dockerGiven bool) (string, string) {
+	switch {
+	case !diskGiven && !dockerGiven:
+		return cacheDisk, cacheDockerDisk
+	case !diskGiven:
+		if mib, err := size.ParseMiB(dockerDisk); err == nil && mib <= math.MaxUint32-cacheWorkspaceMiB {
+			disk = fmt.Sprintf("%dM", mib+cacheWorkspaceMiB)
+		}
+	case !dockerGiven:
+		// Never less than without --cache.
+		if mib, err := size.ParseMiB(disk); err == nil && mib > cacheWorkspaceMiB+spec.Defaults.DockerMiB {
+			dockerDisk = fmt.Sprintf("%dM", mib-cacheWorkspaceMiB)
+		}
+	}
+	return disk, dockerDisk
+}
+
+// parseCache turns the cache flags into a CacheConfig without its
 // Dir, which needs the Pool ID. It is nil when the cache is off.
 func parseCache(on bool, growth string, gap time.Duration) (*pool.CacheConfig, error) {
 	if !on {

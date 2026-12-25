@@ -101,17 +101,29 @@ func TestScriptArgsPassTheLoopSizeAsAPositionalArgument(t *testing.T) {
 	}
 }
 
-// A failing cleanup of the prototype cache must not turn a finished job into a
+// Failing to get the Cache ready must not turn a finished job into a
 // failed Runner. Runs the real script with stand-ins for docker, sudo and run.sh.
-func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
+func TestPreparingTheCacheKeepsTheExitStatus(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("no bash")
 	}
-	for _, want := range []int{0, 3} {
+	for _, tc := range []struct {
+		want   int
+		docker string // stand-in; the prelude needs a working "docker info"
+		clean  bool   // the disk gets unmounted, so it may be saved
+	}{
+		{0, "exit 0", true},
+		{3, "exit 0", true},
+		{0, `[ "$1" = info ]`, false},
+		{3, `[ "$1" = info ]`, false},
+		// A container that cannot be removed: what it wrote is still there.
+		{0, `[ "$1" != ps ] || echo id`, false},
+	} {
+		want := tc.want
 		dir := t.TempDir()
 		for name, body := range map[string]string{
-			"docker": `[ "$1" = info ]`, // everything but `docker info` fails
+			"docker": tc.docker,
 			"sudo": `case "$1" in dockerd) exec sleep 60 ;; kill) shift; kill "$@" ;;
 				mount) echo "$4" >>` + dir + `/mounts ;; umount) echo "$3" >>` + dir + `/umounts ;; esac`,
 			"df":     "echo 1 2",
@@ -134,8 +146,11 @@ func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
 		if !strings.Contains(string(out), "\n"+JobOver+"\n") {
 			t.Errorf("the host is not told that the job is over:\n%s", out)
 		}
-		if !strings.Contains(string(out), "cache: disk unmounted") {
-			t.Errorf("cleanup did not finish:\n%s", out)
+		if got := strings.Contains(string(out), "cache: disk unmounted"); got != tc.clean {
+			t.Errorf("docker %q: disk unmounted = %v, want %v:\n%s", tc.docker, got, tc.clean, out)
+		}
+		if !tc.clean {
+			continue
 		}
 		// A folder left mounted keeps the disk busy, and it is then never saved.
 		lines := func(name string) []string {
@@ -214,6 +229,24 @@ git fetch -q --depth=1 ~/up +main:refs/remotes/origin/main && git checkout -q --
 			}
 		})
 	}
+	t.Run("tags stay out", func(t *testing.T) {
+		out := run(t, "https://github.com/o/r", `
+git -C "$ws" tag loose && git -C "$ws" tag packed && git -C "$ws" pack-refs --all && git -C "$ws" tag again
+cache_git_save; rm -rf _work; cache_git_restore; git -C "$ws" for-each-ref --format='%(refname)'
+`)
+		if out != "refs/remotes/origin/main\n" {
+			t.Errorf("refs:\n%s", out)
+		}
+	})
+	t.Run("partial clone", func(t *testing.T) {
+		out := run(t, "https://github.com/o/r", `
+git -C "$ws" config remote.origin.promisor true && cache_git_save && find cache
+git -C "$ws" config --unset remote.origin.promisor && touch "$ws/.git/objects/pack/pack-1.promisor" && cache_git_save && find cache
+`)
+		if out != "cache\ncache\n" {
+			t.Errorf("kept something:\n%s", out)
+		}
+	})
 	for _, url := range []string{"https://github.com/other/r", "https://x:SECRET@github.com/o/r"} {
 		t.Run(url, func(t *testing.T) {
 			if out := run(t, url, "cache_git_save; find cache"); strings.TrimSpace(out) != "cache" {

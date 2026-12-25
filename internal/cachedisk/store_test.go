@@ -42,6 +42,7 @@ type fixture struct {
 	t       *testing.T
 	dir     string
 	clock   time.Time
+	image   string
 	formats int
 }
 
@@ -51,7 +52,7 @@ func newFixture(t *testing.T) *fixture {
 
 func (f *fixture) open(size int64) *Store {
 	f.t.Helper()
-	s, err := Open(context.Background(), f.dir, size, func() time.Time { return f.clock }, func(_ context.Context, p string) error {
+	s, err := Open(context.Background(), f.dir, size, f.image, func() time.Time { return f.clock }, func(_ context.Context, p string) error {
 		f.formats++
 		fakeExt4(f.t, p, 1, false)
 		return nil
@@ -211,7 +212,7 @@ func TestResets(t *testing.T) {
 }
 
 func TestFormatFailureIsReported(t *testing.T) {
-	_, err := Open(t.Context(), t.TempDir(), testMiB, time.Now, func(context.Context, string) error { return errors.New("boom") })
+	_, err := Open(t.Context(), t.TempDir(), testMiB, "", time.Now, func(context.Context, string) error { return errors.New("boom") })
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Errorf("Open = %v", err)
 	}
@@ -254,5 +255,39 @@ func TestSparseCopyKeepsDataAndHoles(t *testing.T) {
 	}
 	if d, err := copyImage(dst, dst+"2"); err != nil || d.Bytes > c.Bytes+(4<<20) {
 		t.Errorf("copy occupies %d bytes, source %d (%v)", d.Bytes, c.Bytes, err)
+	}
+}
+
+func TestAnotherRunnerImageStartsOver(t *testing.T) {
+	f := newFixture(t)
+	f.image = "a:1"
+	s := f.open(testMiB)
+	l := f.lease(s, "r1")
+	fakeExt4(t, l.Path, 9, false)
+	saved := f.update(s, l, Save)
+	if got := f.open(testMiB).State(); got != saved {
+		t.Errorf("same image: %+v, want %+v", got, saved)
+	}
+	f.image = "b:1"
+	if got := f.open(testMiB).State(); !got.Empty || got.Version <= saved.Version || got.Image != "b:1" {
+		t.Errorf("another image: %+v, want an empty cache", got)
+	}
+}
+
+func TestDropOnlyTheVersionThatFailed(t *testing.T) {
+	f := newFixture(t)
+	s := f.open(testMiB)
+	first := s.State()
+	if ok, err := s.Drop(first.Version); ok || err != nil {
+		t.Errorf("Drop of an empty cache = %v, %v", ok, err)
+	}
+	l := f.lease(s, "r1")
+	fakeExt4(t, l.Path, 9, false)
+	saved := f.update(s, l, Save)
+	if ok, err := s.Drop(first.Version); ok || err != nil || s.State() != saved {
+		t.Errorf("Drop of an old version = %v, %v; state %+v", ok, err, s.State())
+	}
+	if ok, err := s.Drop(saved.Version); !ok || err != nil || !s.State().Empty {
+		t.Errorf("Drop of the current version = %v, %v; state %+v", ok, err, s.State())
 	}
 }
