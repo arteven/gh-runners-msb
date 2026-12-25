@@ -111,7 +111,7 @@ func TestPreparingTheCacheKeepsTheExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		want   int
 		docker string // stand-in; the prelude needs a working "docker info"
-		clean  bool   // the disk gets unmounted, so it may be saved
+		clean  bool   // the disk is called ready, so it may be saved
 	}{
 		{0, "exit 0", true},
 		{3, "exit 0", true},
@@ -146,8 +146,8 @@ func TestPreparingTheCacheKeepsTheExitStatus(t *testing.T) {
 		if !strings.Contains(string(out), "\n"+JobOver+"\n") {
 			t.Errorf("the host is not told that the job is over:\n%s", out)
 		}
-		if got := strings.Contains(string(out), "cache: disk unmounted"); got != tc.clean {
-			t.Errorf("docker %q: disk unmounted = %v, want %v:\n%s", tc.docker, got, tc.clean, out)
+		if got := strings.Contains(string(out), "\n"+DiskReady+"\n"); got != tc.clean {
+			t.Errorf("docker %q: disk ready = %v, want %v:\n%s", tc.docker, got, tc.clean, out)
 		}
 		if !tc.clean {
 			continue

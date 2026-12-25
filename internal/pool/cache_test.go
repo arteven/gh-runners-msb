@@ -3,9 +3,7 @@ package pool
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +13,7 @@ import (
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 
 	"github.com/arteven/gh-runners-msb/internal/cachedisk"
+	"github.com/arteven/gh-runners-msb/internal/cachedisk/cachedisktest"
 	"github.com/arteven/gh-runners-msb/internal/github"
 	"github.com/arteven/gh-runners-msb/internal/github/githubtest"
 	"github.com/arteven/gh-runners-msb/internal/msbprofile"
@@ -92,31 +91,11 @@ func TestDecideSave(t *testing.T) {
 	}
 }
 
-// setUsed fakes the superblock of a 64 MiB ext4 image.
-func setUsed(t *testing.T, path string, used int64) {
-	t.Helper()
-	sb := make([]byte, 1024)
-	le := binary.LittleEndian
-	le.PutUint32(sb[0x4:], 64<<8)
-	le.PutUint32(sb[0xC:], uint32((64-used)<<8))
-	le.PutUint32(sb[0x18:], 2)
-	le.PutUint16(sb[0x38:], 0xEF53)
-	le.PutUint16(sb[0x3A:], 1)
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if _, err := f.WriteAt(sb, 1024); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func cacheFixture(t *testing.T, gh github.Port) (*runner, *bytes.Buffer) {
 	t.Helper()
 	out := &bytes.Buffer{}
 	store, err := cachedisk.Open(t.Context(), filepath.Join(t.TempDir(), "c"), 64, "img", time.Now,
-		func(_ context.Context, p string) error { setUsed(t, p, 1); return nil })
+		func(_ context.Context, p string) error { cachedisktest.WriteExt4(t, p, 1, false); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +133,7 @@ func TestSaveReplacesOnlyIdleRunnersWithAnOlderCopy(t *testing.T) {
 		}
 	}
 	p.untrack(4) // ended by itself
-	setUsed(t, lease.Path, 30)
+	cachedisktest.WriteExt4(t, lease.Path, 30, false)
 
 	p.updateCache(t.Context(), p.testLog(), lease, "r", 7, time.Now())
 
@@ -190,7 +169,7 @@ func TestUpdateCacheKeepsTheCacheForUntrustedOrUnknownJobs(t *testing.T) {
 	for id, want := range map[int64]string{1: "the event is not", 2: "does not show the job as completed", 3: "no job found"} {
 		p, out := cacheFixture(t, fake)
 		lease := mustLease(t, p, "r")
-		setUsed(t, lease.Path, 30)
+		cachedisktest.WriteExt4(t, lease.Path, 30, false)
 		p.updateCache(t.Context(), p.testLog(), lease, "r", id, time.Now())
 		if st := p.cache.State(); st.Version != 1 || !strings.Contains(out.String(), "cache: not saved: ") || !strings.Contains(out.String(), want) {
 			t.Errorf("job %d: state %+v, console:\n%s", id, st, out)
@@ -207,7 +186,7 @@ func TestSecondSaveFromTheSameBaseIsRefused(t *testing.T) {
 	leases := []*cachedisk.Lease{mustLease(t, p, "a"), mustLease(t, p, "b")}
 	var wg sync.WaitGroup
 	for i, l := range leases {
-		setUsed(t, l.Path, 30)
+		cachedisktest.WriteExt4(t, l.Path, 30, false)
 		wg.Go(func() { p.updateCache(t.Context(), p.testLog(), l, "x", int64(i+1), time.Now()) })
 	}
 	wg.Wait()
@@ -227,7 +206,7 @@ func TestReplacementRacingADrain(t *testing.T) {
 		fake.SetBusy(3, true)
 		p, out := cacheFixture(t, fake)
 		lease := mustLease(t, p, "r")
-		setUsed(t, lease.Path, 30)
+		cachedisktest.WriteExt4(t, lease.Path, 30, false)
 		var mu sync.Mutex
 		cancelled := map[int]bool{}
 		for n := 1; n <= 3; n++ {

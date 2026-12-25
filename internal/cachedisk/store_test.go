@@ -3,40 +3,17 @@ package cachedisk
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/arteven/gh-runners-msb/internal/cachedisk/cachedisktest"
 )
 
-const testMiB = 64
-
-// fakeExt4 writes a superblock saying used MiB of the image are in use; dirty
-// is a disk whose VM died with it mounted.
-func fakeExt4(t *testing.T, path string, used int64, dirty bool) {
-	t.Helper()
-	sb := make([]byte, 1024)
-	le := binary.LittleEndian
-	le.PutUint32(sb[0x4:], testMiB<<8) // 4 KiB blocks
-	le.PutUint32(sb[0xC:], uint32((testMiB-used)<<8))
-	le.PutUint32(sb[0x18:], 2)
-	le.PutUint16(sb[0x38:], 0xEF53)
-	le.PutUint16(sb[0x3A:], 1)
-	if dirty {
-		le.PutUint32(sb[0x60:], 0x4)
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if _, err := f.WriteAt(sb, 1024); err != nil {
-		t.Fatal(err)
-	}
-}
+const testMiB = cachedisktest.SizeMiB
 
 type fixture struct {
 	t       *testing.T
@@ -54,7 +31,7 @@ func (f *fixture) open(size int64) *Store {
 	f.t.Helper()
 	s, err := Open(context.Background(), f.dir, size, f.image, func() time.Time { return f.clock }, func(_ context.Context, p string) error {
 		f.formats++
-		fakeExt4(f.t, p, 1, false)
+		cachedisktest.WriteExt4(f.t, p, 1, false)
 		return nil
 	})
 	if err != nil {
@@ -100,7 +77,7 @@ func TestSaveIsWhatLaterLeasesGetAndSurvivesARestart(t *testing.T) {
 	}
 	l := f.lease(s, "r1")
 	other := f.lease(s, "r2")
-	fakeExt4(t, l.Path, 20, false)
+	cachedisktest.WriteExt4(t, l.Path, 20, false)
 
 	st := f.update(s, l, Save)
 	if st.Version != 2 || st.Empty || st.Used != 20<<20 || !st.Saved.Equal(f.clock) {
@@ -136,7 +113,7 @@ func TestKeepLeavesTheCacheAndReleaseDeletesTheCopy(t *testing.T) {
 	f := newFixture(t)
 	s := f.open(testMiB)
 	l := f.lease(s, "r1")
-	fakeExt4(t, l.Path, 20, false)
+	cachedisktest.WriteExt4(t, l.Path, 20, false)
 	if st := f.update(s, l, Keep); st.Version != 1 || !st.Empty {
 		t.Errorf("state = %+v", st)
 	}
@@ -149,7 +126,7 @@ func TestKeepLeavesTheCacheAndReleaseDeletesTheCopy(t *testing.T) {
 func TestUncleanDiskHasNoUsage(t *testing.T) {
 	f := newFixture(t)
 	l := f.lease(f.open(testMiB), "r1")
-	fakeExt4(t, l.Path, 20, true)
+	cachedisktest.WriteExt4(t, l.Path, 20, true)
 	if _, err := l.Usage(); err == nil || !strings.Contains(err.Error(), "not unmounted cleanly") {
 		t.Errorf("Usage = %v", err)
 	}
@@ -160,7 +137,7 @@ func TestResets(t *testing.T) {
 		f := newFixture(t)
 		s := f.open(testMiB)
 		l := f.lease(s, "r1")
-		fakeExt4(t, l.Path, 20, false)
+		cachedisktest.WriteExt4(t, l.Path, 20, false)
 		f.update(s, l, Save)
 		return f, s
 	}
@@ -263,7 +240,7 @@ func TestAnotherRunnerImageStartsOver(t *testing.T) {
 	f.image = "a:1"
 	s := f.open(testMiB)
 	l := f.lease(s, "r1")
-	fakeExt4(t, l.Path, 9, false)
+	cachedisktest.WriteExt4(t, l.Path, 9, false)
 	saved := f.update(s, l, Save)
 	if got := f.open(testMiB).State(); got != saved {
 		t.Errorf("same image: %+v, want %+v", got, saved)
@@ -282,7 +259,7 @@ func TestDropOnlyTheVersionThatFailed(t *testing.T) {
 		t.Errorf("Drop of an empty cache = %v, %v", ok, err)
 	}
 	l := f.lease(s, "r1")
-	fakeExt4(t, l.Path, 9, false)
+	cachedisktest.WriteExt4(t, l.Path, 9, false)
 	saved := f.update(s, l, Save)
 	if ok, err := s.Drop(first.Version); ok || err != nil || s.State() != saved {
 		t.Errorf("Drop of an old version = %v, %v; state %+v", ok, err, s.State())

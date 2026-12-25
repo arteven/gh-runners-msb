@@ -170,7 +170,7 @@ A Runner's copy becomes the saved disk only when all of this holds:
 - The saved disk has not changed since that Runner started, so no job erases what another one added. The cache therefore fills up over a few runs.
 - The last save was at least `--cache-save-gap` ago.
 
-After a save, idle Runners are replaced so that they get the new copy. Containers, volumes and networks are removed before a save, and processes that a job left behind and that still use the cache are stopped. Deleted files are erased from the disk; if that fails, nothing is saved. The cache starts over after 7 days, when `--docker-disk` or `--image` changes, or when a save would leave the disk over 80% full. If a Runner's copy cannot be made, it goes without. If a Runner fails with the cache, the next one in that Slot goes without; if that works and the cache fails again, the cache starts over.
+After a save, idle Runners are replaced so that they get the new copy. Containers, volumes and networks are removed before a save, and processes that a job left behind and that still use the cache are stopped. What deleted files contained is erased from the disk, though their names can remain; if that fails, nothing is saved. The cache starts over after 7 days, when `--docker-disk` or `--image` changes, or when a save would leave the disk over 80% full. If a Runner's copy cannot be made, it goes without. If a Runner fails with the cache, the next one in that Slot goes without; if that works and the cache fails again, the cache starts over.
 
 What to watch in the output:
 
