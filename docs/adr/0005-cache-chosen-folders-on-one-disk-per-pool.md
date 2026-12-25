@@ -17,7 +17,8 @@ On real microVMs the second run of a large test job downloaded 0.22 MiB instead 
 - A folder that is not on the list is downloaded every time. The list in `internal/guest/prelude.sh` holds folders for downloads, toolchains and build caches, never one that also keeps credentials, because every job of the Pool can read the Cache. Settings and installed environments inside them are removed before a save.
 - That is also why `--cache` is refused on public repositories, with or without `--allow-public-repo`, and why release and deploy jobs belong in a Pool without it.
 - Of a checkout only this repository's objects and the branches of `origin` are kept. Its config, hooks and submodules can hold the job's token, and leftover tags would be in the way of a job that makes them.
-- Jobs are root and can read the raw disk, so deleting a file does not hide it. Containers' environment, logs and volumes never reach the Cache disk, and free blocks are trimmed before a save. If trimming fails, the disk is not saved.
+- Jobs are root and can read the raw disk, so deleting a file does not hide it. Of Docker's data only images, layers and build cache are kept; everything else is deleted and the free blocks are trimmed before a save. If either fails, the disk is not saved.
+- Docker runs with its classic image store when `--cache` is on. The newer containerd store keeps images in the same database as the environment of every container that ran, and removing a container does not erase it there.
 - A Cache belongs to one Runner image, because user IDs and toolchains may not fit another.
 - The host asks GitHub whether a job was a Trusted job; nothing the guest says counts.
 - When several Runners finish, the first save wins and the others are dropped. The Cache fills up over a few runs instead of merging disks.

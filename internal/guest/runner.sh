@@ -62,6 +62,12 @@ cache_finish() {
   for ((i=0; i<60; i++)); do [ -d "/proc/$daemon_pid" ] || break; sleep 1; done
   if [ -d "/proc/$daemon_pid" ]; then echo 'cache: dockerd did not stop'; return; fi
   daemon_pid=''
+  # Of Docker's data keep the images and the build cache (which needs engine-id),
+  # and nothing about containers, volumes, networks or whatever else there is.
+  if ! sudo find "$cache_dir/docker" -mindepth 1 -maxdepth 1 ! -name image ! -name overlay2 ! -name buildkit ! -name engine-id \
+      -exec rm -rf --one-file-system {} +; then
+    echo 'cache: could not remove what containers left'; return
+  fi
   cache_stop_users
   cache_git_save
   rm -rf /home/runner/.npm/_logs
