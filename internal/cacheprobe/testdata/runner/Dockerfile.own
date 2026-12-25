@@ -1,0 +1,8 @@
+# PROBE for #62, throwaway: the probe's image with its own files where the cache
+# would go: ~/.m2, which belongs to root, and apt's package lists.
+ARG BASE
+FROM ${BASE}
+USER root
+RUN apt-get update && mkdir -p /home/runner/.m2/repository/own \
+    && echo own >/home/runner/.m2/repository/own/file && echo '<settings/>' >/home/runner/.m2/settings.xml
+USER runner

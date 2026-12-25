@@ -2,8 +2,10 @@
 # PROBE for #62: the "jobs". Prints "@probe <question> <key>=<value> ..." lines,
 # which the test on the host forwards. Runs as runner; see run.sh.
 #   job.sh tools <n> <seconds> <sha> <ref>     checkout and every tool, n is 1 or 2
-#   job.sh checkout <n> <depth> <sha> <ref>    actions/checkout only
-#   job.sh gradle-daemon | gradle-after        leave a real Gradle daemon; the Runner after it
+#   job.sh checkout <n> <mark or -> <reused true|false> <sha> <ref> [<input>=<value> ...]
+#                                              actions/checkout only
+#   job.sh trim <write|check|time> <id>        is what a job deletes gone from the disk?
+#   job.sh own-files <n>                       the image has its own ~/.m2 and package lists
 #   job.sh rules <case> <add>                  look for files of earlier jobs, add one
 #   job.sh noop
 #   job.sh step <function>                     (internal) one step, in its own process
@@ -54,6 +56,10 @@ fetch() { # <file> <url>
 fresh() { rm -rf "${work:?}/$1"; mkdir -p "$work/$1"; cd "$work/$1"; }
 need() { local c; for c; do command -v "$c" >/dev/null || { echo "needs $c, which an earlier step should have installed"; return 97; }; done; }
 
+expect() { # <what> <got> <want>
+  echo "@probe expect job=$n what=$1 got=$(q "$2") want=$(q "$3") ok=$([ "$2" = "$3" ] && echo true || echo false)"
+}
+
 deadline=0
 steps=$HOME/.probe-steps # "<bytes> <step>"
 # run <name> <where it lands> <limit in s>: one measured step, function do_<name>.
@@ -66,7 +72,7 @@ run() {
   t0=$(($(ms) - t0)) b0=$(($(rx) - b0))
   echo "$b0 $name" >>"$steps"
   if [ "$rc" = 0 ]; then
-    echo "@probe tool job=$n name=$name mib=$(mib $b0) s=$(sec $t0) lands=${lands/#$HOME/\~} on_cache=$(on_cache "$lands")"
+    echo "@probe tool job=$n name=$name mib=$(mib $b0) bytes=$b0 s=$(sec $t0) lands=${lands/#$HOME/\~} on_cache=$(on_cache "$lands")"
     # A step's own findings.
     sed -n 's/^@/@probe /p' "$logs/$n-$name.log"
     return
@@ -105,13 +111,17 @@ do_post-steps() { /opt/probe/action.py post; }
 # dtolnay/rust-toolchain is a composite action: these are its shell steps from
 # memory, not its code.
 do_rust-toolchain() {
+  local log=$RUNNER_TEMP/rust.log had
+  had=$(ls "$HOME/.rustup/toolchains" 2>/dev/null | xargs)
+  echo "@rust job=$n rustup_on_path=$(command -v rustup >/dev/null && echo true || echo false) settings_toml=$([ -e "$HOME/.rustup/settings.toml" ] && echo true || echo false) toolchains=$(q "$had")"
   if ! command -v rustup >/dev/null; then
     curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --default-toolchain none -y
     export PATH=$PATH:$HOME/.cargo/bin
-  else echo '@rustup already_on_path=true'; fi
-  rustup toolchain install "$rust_v" --profile minimal --no-self-update
+  fi
+  rustup toolchain install "$rust_v" --profile minimal --no-self-update 2>&1 | tee "$log"
   rustup default "$rust_v"
   rustc --version --verbose
+  if [ "$n" = 2 ]; then expect rust_components_downloaded "$(grep -ciE 'downloading|installing component' "$log" || true)" 0 | sed 's/^@probe /@/'; fi
 }
 
 leak_check() { # <when> <path>...: is the job's token, or a sign of it, in these paths?
@@ -125,27 +135,51 @@ leak_check() { # <when> <path>...: is the job's token, or a sign of it, in these
   rm -f "$forms".*
   echo "@probe leak job=$n when=$when files_searched=$({ sudo find "$@" -type f 2>/dev/null || true; } | wc -l) files_with:$out"
 }
-# checkout <depth> <sha> <ref>: actions/checkout of this repository.
+# checkout <reused true|false> <sha> <ref> [<input>=<value> ...]: actions/checkout
+# of this repository; reused is whether an earlier job's .git should be there.
 checkout() {
-  local d=$GITHUB_WORKSPACE/.git before
+  local d=$GITHUB_WORKSPACE/.git want=$1; shift
   if [ "$n" != 1 ]; then leak_check before-checkout "$cache/git" "$d"; fi
   before=$([ -d "$d/objects" ] && echo true || echo false)
-  echo "@probe git job=$n when=before-checkout restored=$before mib=$(du -sm "$d" 2>/dev/null | cut -f1) head=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null || echo none) shallow=$([ -e "$d/shallow" ] && echo true || echo false)"
-  export depth=$1 GITHUB_SHA=$2 GITHUB_REF=$3 GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH=$HOME/.probe-event.json
-  export GITHUB_REF_NAME=${3#refs/heads/} GITHUB_REF_TYPE=branch
-  case $3 in refs/pull/*) GITHUB_EVENT_NAME=pull_request GITHUB_REF_NAME=${3#refs/pull/} ;; esac
-  jq -n --arg r "$repo" --arg s "$2" --arg ref "$3" '{ref: $ref, after: $s, repository: {full_name: $r, private: false, default_branch: "main"}}' >"$GITHUB_EVENT_PATH"
+  echo "@probe git job=$n when=before-checkout restored=$before mib=$(du -sm "$d" 2>/dev/null | cut -f1) head=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null || echo none) shallow=$([ -e "$d/shallow" ] && echo true || echo false) tags=$(q "$(git --git-dir="$d" tag 2>/dev/null | xargs)")"
+  expect git_restored "$before" "$want"
+  if [ "$n" != 1 ]; then expect tags_before_checkout "$(git --git-dir="$d" tag 2>/dev/null | xargs)" ''; fi
+  export before GITHUB_SHA=$1 GITHUB_REF=$2 GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH=$HOME/.probe-event.json
+  export GITHUB_REF_NAME=${2#refs/heads/} GITHUB_REF_TYPE=branch
+  case $2 in refs/pull/*) GITHUB_EVENT_NAME=pull_request GITHUB_REF_NAME=${2#refs/pull/} ;; esac
+  jq -n --arg r "$repo" --arg s "$1" --arg ref "$2" '{ref: $ref, after: $s, repository: {full_name: $r, private: false, default_branch: "main"}}' >"$GITHUB_EVENT_PATH"
+  shift 2
+  export checkout_inputs=$*
   mkdir -p "$GITHUB_WORKSPACE"
   run checkout "$d" 90
   # The control: in this job the token must be somewhere for the search to find.
   if [ "$n" = 1 ]; then leak_check control-while-the-job-runs "$GITHUB_WORKSPACE/.git" "$RUNNER_TEMP"; fi
 }
 do_checkout() {
-  action actions/checkout "fetch-depth=$depth"
-  local log=$RUNNER_TEMP/action.log head
+  local log=$RUNNER_TEMP/action.log head deleted init
+  # shellcheck disable=SC2086 # inputs without spaces
+  action actions/checkout $checkout_inputs
   cd "$GITHUB_WORKSPACE"; head=$(git rev-parse HEAD)
-  echo "@git job=$n when=after-checkout depth=$depth ref=$GITHUB_REF deleted_contents=$(grep -c 'Deleting the contents' "$log" || true) init=$(grep -cE 'Initializing the repository|git init' "$log" || true) fetches=$(grep -cE '\[command\].*git .*fetch' "$log" || true)" \
-    "head_ok=$([ "$head" = "$GITHUB_SHA" ] && echo true || echo false) head=$head dirty_files=$(git status --porcelain | wc -l) files=$(git ls-files | wc -l) commits=$(git rev-list --count HEAD) fsck=$(git fsck --connectivity-only >/dev/null 2>&1 && echo ok || echo bad)"
+  deleted=$(grep -c 'Deleting the contents' "$log" || true) init=$(grep -cE 'Initializing the repository|git init' "$log" || true)
+  echo "@git job=$n when=after-checkout inputs=$(q "$checkout_inputs") ref=$GITHUB_REF deleted_contents=$deleted init=$init fetches=$(grep -cE '\[command\].*git .*fetch' "$log" || true)" \
+    "head=$head dirty_files=$(git status --porcelain | wc -l) files=$(git ls-files | wc -l) files_there=$(find . -path ./.git -prune -o -type f -print | wc -l) commits=$(git rev-list --count HEAD) tags=$(git tag | wc -l)" \
+    "partial=$(q "$(git config --get-regexp 'promisor|partialclone' | xargs) $(find .git/objects/pack -name '*.promisor' | wc -l) promisor packs") fsck=$(git fsck --connectivity-only >/dev/null 2>&1 && echo ok || echo bad)"
+  {
+    expect head "$head" "$GITHUB_SHA"
+    if [ "$before" = true ]; then expect git_reused "deleted=$deleted init=$init" 'deleted=0 init=0'; fi
+    case $checkout_inputs in *fetch-tags=true*)
+      expect tags_as_on_github "$(git for-each-ref --format='%(objectname) %(refname)' refs/tags | md5sum)" \
+        "$(git ls-remote --tags --refs origin | tr '\t' ' ' | sort -k2 | md5sum)" ;;
+    esac
+  } | sed 's/^@probe /@/'
+}
+# Tags a job makes, one with the name of a tag on GitHub, and packed and loose ones.
+do_make-tags() {
+  local t; cd "$GITHUB_WORKSPACE"
+  t=$(git ls-remote --tags --refs origin | head -n 1 | sed 's#.*refs/tags/##')
+  git tag -f "${t:-probe-other}"; git tag probe-packed; git pack-refs --all; git tag probe-loose
+  git -c user.name=probe -c user.email=probe@localhost tag -a -m probe probe-annotated
+  echo "@git job=$n when=tags-made tags=$(q "$(git tag | xargs)") as_on_github=$(q "$t")"
 }
 
 # ---- other downloads -------------------------------------------------------
@@ -202,38 +236,11 @@ audit() { # what in the cached folders of the home directory is not runner's, or
   done
   echo "@probe owner job=$n when=$1 checked=$(cached_dirs | grep -c ^/home/) lists_partial=$(q "$(sudo stat -c '%U %a' /var/lib/apt/lists/partial /var/cache/apt/archives/partial)")"
 }
-# Sizes on the root disk, without the cached, project and temp folders. Not
-# du -x: the root is an overlay, whose files have another device number than its
-# folders, and du -x then counts none of them.
-snap() {
-  local d not=()
-  for d in /proc /sys /dev /run "$cache" "$work" "$RUNNER_TEMP" $(cached_dirs); do not+=("--exclude=$d"); done
-  { sudo du -k --max-depth=5 "${not[@]}" / 2>/dev/null || true; } | LC_ALL=C sort -t $'\t' -k2,2 >"/tmp/du.$1"
-}
-growth() { # the folders that grew most on the root disk, which is thrown away
-  LC_ALL=C join -t $'\t' -1 2 -2 2 -a 2 -e 0 -o 0,1.1,2.1 /tmp/du.before /tmp/du.after |
-    awk -F'\t' '$1 == "/" { all = $3 - $2 }
-      $3 - $2 >= 2048 { n++; p[n] = $1; g[n] = own[n] = $3 - $2 }
-      END { # a folder counts only what no listed folder inside it accounts for
-        for (i = 1; i <= n; i++) { up = 0
-          for (j = 1; j <= n; j++) if (j != i && index(p[i], (p[j] == "/" ? "" : p[j]) "/") == 1 && (!up || length(p[j]) > length(p[up]))) up = j
-          if (up) own[up] -= g[i] }
-        printf "%d\t@probe missed path=TOTAL grew_mib=%d\n", 2 ^ 31 - 1, all / 1024
-        for (i = 1; i <= n; i++) if (own[i] >= 2048) printf "%d\t@probe missed path=%s grew_mib=%d\n", own[i], p[i], own[i] / 1024 }' |
-    sort -rn | cut -f2 | head -n 25 | cat
-}
-holders() { # processes with a cached folder as cwd or an open file in it
-  local d pids
-  cached_dirs | grep ^/home/ | while read -r d; do
-    pids=$(sudo find /proc/[0-9]*/cwd /proc/[0-9]*/fd /proc/[0-9]*/map_files \( -lname "$d" -o -lname "$d/*" \) 2>/dev/null | cut -d/ -f3 | sort -u | tr '\n' ' ' || true)
-    [ -z "$pids" ] || echo "@probe background job=$n when=before-the-job-ends dir=${d/#$HOME/\~} held_by=$(q "$(for p in $pids; do tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" | tail -c 70 || true; done)")"
-  done
-}
 marks=$HOME/.npm/probe # files with a checksum, for later Runners to find
 add_mark() { mkdir -p "$marks/$1"; head -c "$2" /dev/urandom >"$marks/$1/data"; (cd "$marks/$1"; sha256sum data >sum); }
 see_marks() {
   local m sees=''
-  for m in base pull_request survivor gradle-daemon drain; do
+  for m in base pull_request survivor drain sparse filter tags full trim; do
     [ ! -d "$marks/$m" ] || sees+="$m=$(cd "$marks/$m" && sha256sum --quiet -c sum >/dev/null 2>&1 && echo intact || echo damaged),"
   done
   [ ! -e "$tc/probe-root-only" ] || sees+="root-only-readable=$([ -r "$tc/probe-root-only" ] && echo true || echo false),"
@@ -246,8 +253,7 @@ job_tools() {
   local d rest0; rest0=$(rx)
   echo "@probe leftovers job=$n containers=$(docker ps -aq | wc -l) volumes=$(docker volume ls -q | wc -l) images=$(docker images -q | wc -l)"
   audit start
-  if [ "$n" = 1 ]; then snap before; fi
-  checkout 1 "$3" "$4"
+  checkout "$([ "$n" = 1 ] && echo false || echo true)" "$3" "$4" fetch-depth=1
   run apt /var/cache/apt/archives 150
   run docker-pull /var/lib/docker 150
   run docker-build /var/lib/docker 90
@@ -276,40 +282,120 @@ job_tools() {
   run gradle "$HOME/.gradle/caches" 180
   run sudo-npm "$tc/node" 60
   run sudo-pip "$tc/Python" 60
-  if [ "$n" = 1 ]; then
-    # The prelude has to remove these before the save.
-    docker run -d --name probe -v probe:/data alpine:3.22 sleep 9999 >"$logs/run.log" 2>&1 || echo "@probe leftovers failed=guest-exit error=$(q "$(cat "$logs/run.log")")"
-    snap after
-    growth
-  fi
   run post-steps "$GITHUB_WORKSPACE" 60
-  audit end
-  while read -r d; do echo "@probe folder job=$n dir=${d/#$HOME/\~} mib=$(sudo du -sm "$d" | cut -f1)"; done < <(cached_dirs)
-  holders
   total "$rest0"
+  if [ "$n" = 2 ]; then
+    # rustup may ask whether the channel has changed; a toolchain is over 100 MiB.
+    local b; b=$(awk '$2 == "rust-toolchain" {print $1}' "$steps")
+    echo "@probe expect job=2 what=rust_bytes got=$b want=\"<=102400\" ok=$([ "$b" -le 102400 ] && echo true || echo false)"
+  fi
 }
 
 job_checkout() {
   begin "$1" 150
-  local rest0; rest0=$(rx)
-  checkout "$2" "$3" "$4"
+  local rest0 mark=$2; rest0=$(rx); shift 2
+  see_marks
+  checkout "$@"
+  if [ "$mark" = tags ]; then run make-tags "$GITHUB_WORKSPACE" 30; fi
+  if [ "$mark" != - ]; then add_mark "$mark" 2M; fi # so that this job is saved
   run post-steps "$GITHUB_WORKSPACE" 60
   echo "@probe git job=$n when=job-over received_mib=$(mib $(($(rx) - rest0)))"
 }
 
-job_gradle-daemon() { # and gradle-after, without the leftover
-  begin "$1" 150
-  see_marks
-  # The cached toolchain; the actions did not run in this job.
-  local java; java=$(ls -d "$tc"/Java_*/*/x64 | head -n 1); export JAVA_HOME=$java PATH=$java/bin:$PATH
-  if [ "$n" = gradle-daemon ]; then
-    # Without the ID the real runner leaves the process alone, and so does run.sh.
-    unset RUNNER_TRACKING_ID
-    add_mark "$n" 120M
-  fi
-  run gradle "$HOME/.gradle/caches" 120
-  holders
+# ---- is a deleted file gone? ------------------------------------------------
+
+trim() { sudo /opt/probe/trim.py "$@"; } # root, for the disk itself
+disk() { # a node for the cache disk, whatever /dev has
+  local d=/dev/probe-cache-disk mm; mm=$(findmnt -nro MAJ:MIN --mountpoint "$cache" | head -n 1)
+  [ -b $d ] || sudo mknod $d b "${mm%:*}" "${mm#*:}"
+  echo $d
 }
+scan_disk() { # <when>
+  local d; d=$(disk)
+  trim scan "$trim_id" "$d" "$cache" | sed "s/^/@trim when=$1 where=/"
+}
+do_trim-disk() {
+  local s f out=''; s=/sys/dev/block/$(findmnt -nro MAJ:MIN --mountpoint "$cache" | head -n 1)
+  [ -d "$s/queue" ] || s=$s/..
+  for f in discard_granularity discard_max_bytes discard_max_hw_bytes logical_block_size; do out+=" $f=$(cat "$s/queue/$f" 2>/dev/null || echo none)"; done
+  echo "@trim when=start source=$(findmnt -nro SOURCE --mountpoint "$cache" | head -n 1)$out options=$(q "$(findmnt -nro OPTIONS --mountpoint "$cache" | head -n 1)")"
+}
+do_trim-write() {
+  local c=probe-trim i
+  /opt/probe/trim.py write "$trim_id" "$HOME/.npm/probe-trim"
+  docker pull -q alpine:3.22
+  docker run -d --name $c -e "PROBE_ENV=$(trim text "$trim_id" env)" -v $c:/data alpine:3.22 sh -c 'mkfifo /pipe; cat /pipe; sleep 9999'
+  # Through stdin, so that each text is only in its own place.
+  trim text "$trim_id" log | docker exec -i $c sh -c 'until [ -p /pipe ]; do sleep 0.1; done; cat >/pipe'
+  trim text "$trim_id" volume | docker exec -i $c sh -c 'cat >/data/v'
+  trim text "$trim_id" layer | docker exec -i $c sh -c 'cat >/layer'
+  for ((i=0; i<20; i++)); do ! docker logs $c 2>&1 | grep -q . || break; sleep 0.5; done
+  echo "@trim when=written env=$(docker inspect $c | grep -cF "$(trim text "$trim_id" env)" || true) log=$(docker logs $c 2>&1 | grep -cF "$(trim text "$trim_id" log)" || true)" \
+    "volume=$(docker exec $c cat /data/v | wc -l) layer=$(docker exec $c cat /layer | wc -l) driver=$(docker info -f '{{.Driver}}')"
+  sync
+  scan_disk before-the-delete # the control: the scan finds what is there
+  /opt/probe/trim.py delete "$HOME/.npm/probe-trim"
+}
+do_trim-scan() { scan_disk next-runner; }
+do_churn() { # adds and deletes 500 MiB, and keeps 5
+  head -c 500M /dev/urandom >"$HOME/.npm/probe-churn"; sync
+  rm "$HOME/.npm/probe-churn"
+  [ "$n" != check ] || add_mark trim 5M
+}
+do_fstrim() {
+  local t0 rc=0 out; sync; t0=$(ms)
+  out=$(sudo fstrim -v "$cache" 2>&1) || rc=$?
+  echo "@trim when=by-hand after=500-MiB-deleted status=$rc s=$(sec $(($(ms) - t0))) output=$(q "$out")"
+}
+# What jobs do with Docker: build, volumes, healthchecks, compose. Everything is
+# left running for the prelude.
+do_docker-use() {
+  local i c images health='' compose=none
+  images=$(docker images -q | wc -l)
+  echo "@docker job=$n when=start containers=$(docker ps -aq | wc -l) volumes=$(docker volume ls -q | wc -l) images=$images" \
+    "dockerd_errors=$(grep -cE 'level=(error|fatal)' /tmp/dockerd.log || true) first=$(q "$(grep -m1 -E 'level=(error|fatal)' /tmp/dockerd.log || true)")"
+  docker build --progress=plain -t probe:built "$src/docker" 2>&1 | tee "$RUNNER_TEMP/build"
+  docker run --rm --network none probe:built git --version
+  c=$(docker run -d -v probe-data:/data --health-cmd 'test -e /data/ok' --health-interval 1s --health-retries 30 alpine:3.22 sh -c 'sleep 2; touch /data/ok; sleep 9999')
+  for ((i=0; i<30; i++)); do health=$(docker inspect -f '{{.State.Health.Status}}' "$c"); [ "$health" != healthy ] || break; sleep 1; done
+  if docker compose version >/dev/null 2>&1; then
+    mkdir -p "$work/compose"; cd "$work/compose"
+    printf '%s\n' 'services:' '  a: {image: "alpine:3.22", command: "sh -c \"touch /d/ok; sleep 9999\"", volumes: ["d:/d"], healthcheck: {test: "test -e /d/ok", interval: 1s, retries: 20}}' \
+      '  b: {image: "alpine:3.22", command: "sleep 9999", depends_on: {a: {condition: service_healthy}}}' 'volumes: {d: {}}' >compose.yaml
+    docker compose up -d --wait && compose=ok || compose=failed
+  fi
+  echo "@docker job=$n when=used health=$health volume_from_another_container=$(docker run --rm -v probe-data:/data alpine:3.22 ls /data | xargs) compose=$compose build_steps_cached=$(grep -c ' CACHED' "$RUNNER_TEMP/build" || true) running=$(docker ps -q | wc -l)"
+  {
+    expect docker_health "$health" healthy
+    if [ $compose != none ]; then expect docker_compose $compose ok; fi
+    if [ "$n" = check ]; then expect docker_reused "images=$((images > 0)) steps_cached=$(grep -c ' CACHED' "$RUNNER_TEMP/build" || true)" 'images=1 steps_cached=1'; fi
+  } | sed 's/^@probe /@/'
+}
+job_trim() {
+  begin "$1" 200
+  export trim_id=$2
+  see_marks
+  case $n in
+    write)
+      run trim-disk "$cache" 10
+      run docker-use /var/lib/docker 120
+      run trim-write "$HOME/.npm" 90 ;;
+    check) # before anything else writes to the disk
+      run trim-scan "$cache" 60
+      run docker-use /var/lib/docker 90
+      run churn "$HOME/.npm" 60 ;;
+    time)
+      run churn "$HOME/.npm" 60
+      run fstrim "$cache" 60 ;;
+  esac
+}
+
+job_own-files() {
+  begin "$1" 90
+  echo "@probe own-files job=$n m2=$(q "$(stat -c '%U %a' "$HOME/.m2")") kept=$(q "$(cat "$HOME/.m2/repository/own/file")") lists=$(find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock | wc -l) lists_on_cache=$(on_cache /var/lib/apt/lists) archives_on_cache=$(on_cache /var/cache/apt/archives)"
+  run apt-without-update /var/cache/apt/archives 60
+}
+do_apt-without-update() { sudo apt-get install -y --no-install-recommends tree; tree --version; }
 
 job_rules() {
   begin "$1" 60
@@ -319,12 +405,11 @@ job_rules() {
     base) # what the later Runners look for
       tar -C "$marks/base" -c sum | docker import - probe:base >/dev/null
       echo secret | sudo install -m 600 /dev/stdin "$tc/probe-root-only" ;;
-    pull_request) echo changed >"$marks/base/data" ;;
+    pull_request) echo changed >>"$marks/base/data" ;; # still 60 MiB more than before
     survivor) # sudo drops RUNNER_TRACKING_ID and the process is root's: the real runner leaves it
       sudo bash -c "exec >/dev/null 2>&1 <'$marks/$n/data'; cd '$marks'; exec sleep 900" &
       sleep 1 ;;
   esac
-  holders
 }
 
 if [ "$1" = step ]; then
@@ -333,8 +418,9 @@ if [ "$1" = step ]; then
 fi
 case $1 in
   tools) job_tools "$2" "$3" "$4" "$5" ;;
-  checkout) job_checkout "$2" "$3" "$4" "$5" ;;
-  gradle-daemon | gradle-after) job_gradle-daemon "$1" ;;
+  checkout) shift; job_checkout "$@" ;;
+  trim) job_trim "$2" "$3" ;;
+  own-files) job_own-files "$2" ;;
   rules) job_rules "$2" "$3" ;;
   noop) ;;
   step) "do_$2" ;;

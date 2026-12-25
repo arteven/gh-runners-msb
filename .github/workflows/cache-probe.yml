@@ -121,12 +121,15 @@ jobs:
           v=$(gh api repos/actions/runner/releases/latest --jq .tag_name)
           docker build --build-arg "RUNNER_VERSION=${v#v}" -t runner-base:probe image/
           docker build --build-arg BASE=runner-base:probe -t runner:probe internal/cacheprobe/testdata/runner
+          docker build --build-arg BASE=runner:probe -t runner:own - < internal/cacheprobe/testdata/runner/Dockerfile.own
           docker save -o "$RUNNER_TEMP/probe.tar" runner:probe
-          docker image rm runner:probe runner-base:probe
+          docker save -o "$RUNNER_TEMP/own.tar" runner:own
+          docker image rm runner:own runner:probe runner-base:probe
           docker builder prune -af
 
       - name: Probe
         env:
           PROBE_IMAGE_TAR: ${{ runner.temp }}/probe.tar
+          PROBE_OWN_IMAGE_TAR: ${{ runner.temp }}/own.tar
           PROBE_TOKEN: ${{ github.token }} # contents: read; for actions/checkout in the VMs
         run: go test -tags cacheprobe -count=1 -timeout 36m -v ./internal/cacheprobe/

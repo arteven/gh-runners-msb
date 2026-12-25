@@ -6,7 +6,7 @@
 // GitHub and a Runner image whose run.sh does real "jobs" (testdata/runner). It
 // needs Linux, KVM and that image; .github/workflows/cache-probe.yml runs it:
 //
-//	PROBE_IMAGE_TAR=/tmp/probe.tar PROBE_TOKEN=... PROBE_REPO=OWNER/REPO PROBE_REF=refs/heads/...
+//	PROBE_IMAGE_TAR=/tmp/probe.tar PROBE_OWN_IMAGE_TAR=/tmp/own.tar PROBE_TOKEN=... PROBE_REPO=OWNER/REPO PROBE_REF=refs/heads/...
 //	PROBE_SHA_1=<older> PROBE_SHA_2=<newer> PROBE_PR_REF=refs/pull/N/merge PROBE_PR_SHA=... go test -tags cacheprobe -timeout 36m -v ./internal/cacheprobe/
 //
 // Results are lines "PROBE <question> <key>=<value> ...". An answer the probe
@@ -21,21 +21,29 @@
 //	action   how a real action got its tool, from its own log
 //	git, leak   actions/checkout and the kept .git folder; numbers of files with the token
 //	contributor the steps that received most
-//	apt, docker-build, owner, folder, missed, background, leftovers, rules, rustup, env
+//	trim     deleted files on the cache disk: markers found on the host and in the next Runner
+//	apt, docker, docker-build, owner, background, leftovers, rules, rust, own-files, env
 //	         findings of a job; see testdata/runner/job.sh
 //	expect   what the prototype promises, and whether it held
 package cacheprobe
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,7 +59,10 @@ import (
 )
 
 // A localhost/ tag keeps msb from ever looking up registry credentials.
-const image = "localhost/gh-runners-msb-cacheprobe:ci"
+const (
+	image    = "localhost/gh-runners-msb-cacheprobe:ci"
+	ownImage = "localhost/gh-runners-msb-cacheprobe-own:ci" // has files where the cache would go
+)
 
 var (
 	big   = spec.Sizes{CPUs: 2, MemoryMiB: 4096, DiskMiB: 16 << 10, DockerMiB: 10 << 10}
@@ -186,6 +197,7 @@ type job struct {
 	sees    string // the markers the job finds
 	verdict string // part of the Pool's save line
 	stopped bool   // a process it left behind is stopped and the disk unmounted
+	own     string // the folders that are not cached because the image has its own
 }
 
 // push is a successful job for a push to the default branch: trusted.
@@ -259,6 +271,7 @@ func (p *port) jobOf(name string) (k int, id int64, ok bool) {
 
 type scenario struct {
 	name  string
+	image string // "" is image
 	slots int
 	sizes spec.Sizes
 	cache *pool.CacheConfig
@@ -279,6 +292,7 @@ type runner struct {
 	verdict    string // the Pool's line about the save
 	unmount    string // the prelude's line
 	stopped    int    // processes the prelude stopped
+	own        []string
 	sees       string
 	replaced   bool // the Slot moved on and this Runner has no "finished" line
 }
@@ -378,12 +392,21 @@ func (w *watch) read(r *runner, now time.Time) {
 			mark("finished")
 		case fromPool && strings.HasPrefix(msg, "cache: "):
 			r.verdict = strings.TrimPrefix(msg, "cache: ")
+		case strings.HasPrefix(msg, "fstrim: "): // its error
+			say("trim", "scenario="+w.sc.name+" "+kv("when", "before-the-save", "error", msg))
 		case strings.HasPrefix(msg, "cache: "):
 			plain(w.sc.name, msg)
+			if folder, ok := strings.CutSuffix(msg, " is not cached: the Runner image has its own"); ok {
+				r.own = append(r.own, strings.TrimPrefix(folder, "cache: "))
+			}
+			if strings.HasPrefix(msg, "cache: at end: ") {
+				mark("trimming") // sync, fstrim and the unmount come next
+			}
 			if strings.HasPrefix(msg, "cache: stopped process") {
 				r.stopped++
 			}
-			if strings.Contains(msg, "unmount") || strings.Contains(msg, "did not stop") {
+			if strings.Contains(msg, "unmount") || strings.Contains(msg, "did not stop") ||
+				strings.Contains(msg, "could not erase") || strings.Contains(msg, "could not remove") {
 				mark("unmounted")
 				r.unmount = strings.TrimPrefix(msg, "cache: ")
 			}
@@ -461,6 +484,10 @@ func play(t *testing.T, sc scenario) {
 	}
 	sandboxes := lc.Sandboxes()
 	repo := os.Getenv("PROBE_REPO")
+	img := sc.image
+	if img == "" {
+		img = image
+	}
 	id := identity.NewPool("cacheprobe", "github.com/"+repo, sc.name) // each scenario its own Pool ID
 	gh := &port{Fake: &githubtest.Fake{}, jobs: sc.jobs, byID: map[int64]int{}, byName: map[string]int{}, ids: map[string]int64{}, deletes: map[int64]int{}}
 	w := &watch{t: t, sc: sc, gh: gh, prefix: id.Prefix(), logs: filepath.Join(t.TempDir(), "logs")}
@@ -473,7 +500,7 @@ func play(t *testing.T, sc scenario) {
 	state := t.TempDir()
 	go func() {
 		done <- pool.Run(ctx, pool.Config{
-			Slots: sc.slots, Label: "probe", Repo: repo, Identity: id, Sizes: sc.sizes, Image: image,
+			Slots: sc.slots, Label: "probe", Repo: repo, Identity: id, Sizes: sc.sizes, Image: img,
 			GitHub: gh, Backend: msbprofile.Backend{Kind: msbprofile.Local}, Sandboxes: sandboxes,
 			Out: con, Err: con, StateDir: state, LogDir: w.logs, Drain: drain, Cache: sc.cache,
 		})
@@ -559,7 +586,7 @@ func (w *watch) report(jobs []*runner) {
 			"start_s", r.between("seen", "listening"), "copy_s", r.between("seen", "lease"), "create_s", r.between(either(r, "lease", "seen"), "started"),
 			"docker_s", r.between("started", "docker"), "job_s", r.between("listening", "done"),
 			// End: guest's cleanup, then copy-out, destroy and save.
-			"guest_cleanup_s", r.between("done", "unmounted"), "end_s", r.between("done", "finished"),
+			"guest_cleanup_s", r.between("done", "unmounted"), "sync_fstrim_unmount_s", r.between("trimming", "unmounted"), "end_s", r.between("done", "finished"),
 			"stopped_processes", r.stopped, "replaced_without_result", r.replaced, "unmount", r.unmount, "copy", lease, "verdict", r.verdict))
 		j := w.sc.jobs[k]
 		if j.sees != "" {
@@ -568,6 +595,10 @@ func (w *watch) report(jobs []*runner) {
 		if j.stopped {
 			say("expect", kv("scenario", w.sc.name, "job", k+1, "stopped_processes", r.stopped, "unmount", r.unmount, "want", "at least one stopped, disk unmounted",
 				"ok", r.stopped > 0 && r.unmount == "disk unmounted"))
+		}
+		if j.own != "" {
+			got := strings.Join(r.own, ",")
+			say("expect", kv("scenario", w.sc.name, "job", k+1, "not_cached", got, "want", j.own, "ok", got == j.own))
 		}
 		if j.verdict != "" {
 			say("expect", kv("scenario", w.sc.name, "job", k+1, "verdict", r.verdict, "want", j.verdict, "ok", strings.Contains(r.verdict, j.verdict)))
@@ -630,6 +661,110 @@ func (w *watch) leftovers(sandboxes *microsandbox.Sandboxes, id identity.Pool) {
 	}
 }
 
+// ---- is a deleted file gone? -----------------------------------------------
+
+// Where trim.py and job.sh put markers; all but the last are deleted.
+var places = []string{"env", "log", "volume", "layer", "file", "small", "kept"}
+
+// findMarkers counts the markers of trim.py in the file at path, by place, and
+// gives the first offset of each. Put together here as in trim.py.
+func findMarkers(path, id string) (map[string]int, map[string]int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	start := []byte(strings.Join([]string{"pr0be", "m4rk", id, ""}, "-"))
+	const overlap = 200 // more than a whole marker
+	n, first := map[string]int{}, map[string]int64{}
+	buf := make([]byte, overlap+8<<20)
+	kept, at := 0, int64(0) // bytes of the last piece at the start of buf, and their offset
+	for {
+		m, err := io.ReadFull(f, buf[kept:])
+		data, last := buf[:kept+m], err != nil
+		// What starts in the overlap is left for the next piece.
+		limit := len(data) - overlap
+		if last {
+			limit = len(data)
+		}
+		for i := 0; ; {
+			j := bytes.Index(data[i:], start)
+			if j < 0 || i+j >= limit {
+				break
+			}
+			i += j
+			place, _, ok := strings.Cut(string(data[i+len(start):min(len(data), i+overlap)]), "-end")
+			if ok && slices.Contains(places, place) {
+				if n[place]++; n[place] == 1 {
+					first[place] = at + int64(i)
+				}
+			}
+			i += len(start)
+		}
+		if last {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				err = nil
+			}
+			return n, first, err
+		}
+		copy(buf, data[limit:])
+		kept, at = overlap, at+int64(limit)
+	}
+}
+
+// savedImage reports the size and the markers of the saved cache disk in dir.
+func savedImage(t *testing.T, dir, when, id string) {
+	fail := func(err error) {
+		say("trim", kv("scenario", "trim", "where", "host", "when", when, "failed", "probe-broken", "error", err))
+		t.Error(err)
+	}
+	var meta struct {
+		Version int64 `json:"version"`
+		Empty   bool  `json:"empty"`
+		Used    int64 `json:"used_bytes"`
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err == nil {
+		err = json.Unmarshal(b, &meta)
+	}
+	if err != nil {
+		fail(err)
+		return
+	}
+	if meta.Empty {
+		// A valid answer: the Runner's copy was not saved; its verdict says why.
+		say("expect", kv("scenario", "trim", "where", "host", "when", when, "what", "a saved image to search", "version", meta.Version, "ok", false))
+		return
+	}
+	path := filepath.Join(dir, fmt.Sprintf("v%d.img", meta.Version))
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		fail(err)
+		return
+	}
+	begin := time.Now()
+	n, first, err := findMarkers(path, id)
+	if err != nil {
+		fail(err)
+		return
+	}
+	out := []any{"scenario", "trim", "where", "host", "when", when, "image", filepath.Base(path),
+		"allocated_mib", st.Blocks * 512 >> 20, "used_mib", meta.Used >> 20, "size_mib", st.Size >> 20, "scan_s", time.Since(begin)}
+	deleted := 0
+	for _, p := range places {
+		out = append(out, p, n[p])
+		if p != "kept" {
+			deleted += n[p]
+		}
+		if n[p] > 0 {
+			out = append(out, p+"_first_at", first[p])
+		}
+	}
+	say("trim", kv(out...))
+	say("expect", kv("scenario", "trim", "where", "host", "when", when, "deleted_markers", deleted, "want", 0, "ok", deleted == 0))
+	say("expect", kv("scenario", "trim", "where", "host", "when", when, "kept_markers", n["kept"], "want", ">0", "ok", n["kept"] > 0))
+}
+
 // ---- the questions ---------------------------------------------------------
 
 func TestCacheProbe(t *testing.T) {
@@ -649,41 +784,67 @@ func TestCacheProbe(t *testing.T) {
 	env := os.Getenv
 	pr := push()
 	pr.Event, pr.Branch, pr.OnDefaultBranch = "pull_request", "feature", false
+	commit1, commit2 := env("PROBE_SHA_1")+" "+env("PROBE_REF"), env("PROBE_SHA_2")+" "+env("PROBE_REF")
 
-	// The reference for Runner start time, alone on the host.
-	t.Run("nocache", func(t *testing.T) {
-		play(t, scenario{name: "nocache", slots: 1, sizes: big, limit: 5 * time.Minute, jobs: []job{{args: "noop", gh: push()}}})
+	// Does fstrim work on msb's disk, and is what a job deleted, or its containers
+	// held, gone from the saved image and from the next Runner's disk? Also Docker
+	// on a saved disk. The image is searched while no Pool runs.
+	t.Run("trim", func(t *testing.T) {
+		cache := &pool.CacheConfig{Dir: dir(t, "trim"), MinGrowth: 1 << 20}
+		random := make([]byte, 8)
+		rand.Read(random)
+		id := hex.EncodeToString(random)
+		play(t, scenario{name: "trim", slots: 1, sizes: small, cache: cache, limit: 5 * time.Minute, jobs: []job{
+			{args: "trim write " + id, gh: push(), sees: "nothing", verdict: "saved v"},
+		}})
+		savedImage(t, cache.Dir, "after-the-deletes", id)
+		play(t, scenario{name: "trim-next", slots: 1, sizes: small, cache: cache, limit: 6 * time.Minute, jobs: []job{
+			{args: "trim check " + id, gh: push(), verdict: "saved v"},
+			{args: "trim time " + id, gh: pr, sees: "trim=intact,", verdict: "not saved"},
+		}})
+		savedImage(t, cache.Dir, "after-500-MiB-came-and-went", id)
 	})
 
 	// Real actions and every package manager, twice, the second time on a newer
-	// commit. Then a Gradle daemon that outlives its job, and the Runner after
-	// it. Production's defaults; one Slot and nothing in parallel.
+	// commit. Production's defaults; one Slot and nothing in parallel.
 	t.Run("tools", func(t *testing.T) {
-		play(t, scenario{name: "tools", slots: 1, sizes: big, limit: 22 * time.Minute,
-			cache: &pool.CacheConfig{Dir: dir(t, "tools"), MinGrowth: 100 << 20},
+		play(t, scenario{name: "tools", slots: 1, sizes: big, limit: 18 * time.Minute,
+			cache: &pool.CacheConfig{Dir: dir(t, "tools"), MinGrowth: 10 << 20},
 			jobs: []job{
-				{args: "tools 1 600 " + env("PROBE_SHA_1") + " " + env("PROBE_REF"), gh: push(), verdict: "saved v"},
-				{args: "tools 2 360 " + env("PROBE_SHA_2") + " " + env("PROBE_REF"), gh: push()},
-				{args: "gradle-daemon", gh: push(), verdict: "saved v", stopped: true},
-				{args: "gradle-after", gh: push(), sees: "gradle-daemon=intact,"},
+				{args: "tools 1 600 " + commit1, gh: push(), verdict: "saved v"},
+				{args: "tools 2 360 " + commit2, gh: push()},
 			}})
 	})
 
-	// actions/checkout with the whole history, then a pull request with the
-	// default depth on top of it.
-	t.Run("history", func(t *testing.T) {
-		play(t, scenario{name: "history", slots: 1, sizes: small, limit: 5 * time.Minute,
-			cache: &pool.CacheConfig{Dir: dir(t, "history")},
+	// actions/checkout: partial clones are not kept and not in the way, tags a job
+	// made are gone, and full history, tags and a pull request work on a kept .git.
+	t.Run("checkout", func(t *testing.T) {
+		play(t, scenario{name: "checkout", slots: 1, sizes: small, limit: 7 * time.Minute,
+			cache: &pool.CacheConfig{Dir: dir(t, "checkout"), MinGrowth: 1 << 20},
 			jobs: []job{
-				{args: "checkout 1 0 " + env("PROBE_SHA_1") + " " + env("PROBE_REF"), gh: push(), verdict: "saved v"},
-				{args: "checkout 2 0 " + env("PROBE_SHA_2") + " " + env("PROBE_REF"), gh: push()},
-				{args: "checkout 3 1 " + env("PROBE_PR_SHA") + " " + env("PROBE_PR_REF"), gh: pr, verdict: "not saved"},
+				{args: "checkout 1 sparse false " + commit1 + " fetch-depth=1 sparse-checkout=docs", gh: push(), sees: "nothing", verdict: "saved v"},
+				{args: "checkout 2 filter false " + commit1 + " fetch-depth=0 filter=blob:none", gh: push(), sees: "sparse=intact,", verdict: "saved v"},
+				{args: "checkout 3 tags false " + commit1 + " fetch-depth=1", gh: push(), sees: "sparse=intact,filter=intact,", verdict: "saved v"},
+				{args: "checkout 4 full true " + commit2 + " fetch-depth=0 fetch-tags=true", gh: push(), sees: "sparse=intact,filter=intact,tags=intact,", verdict: "saved v"},
+				{args: "checkout 5 - true " + env("PROBE_PR_SHA") + " " + env("PROBE_PR_REF") + " fetch-depth=1", gh: pr, sees: "sparse=intact,filter=intact,tags=intact,full=intact,", verdict: "not saved"},
 			}})
+	})
+
+	// A Runner image with files where the cache would go.
+	t.Run("own-files", func(t *testing.T) {
+		if _, err := microsandbox.Image.Load(context.Background(), env("PROBE_OWN_IMAGE_TAR"), ownImage); err != nil {
+			say("setup", kv("failed", "probe-broken", "error", fmt.Errorf("Image.Load: %w", err)))
+			t.Fatal(err)
+		}
+		const own = "~/.m2/repository,~/.m2/wrapper,/var/lib/apt/lists"
+		play(t, scenario{name: "own-files", image: ownImage, slots: 1, sizes: small, limit: 4 * time.Minute,
+			cache: &pool.CacheConfig{Dir: dir(t, "own-files")},
+			jobs:  []job{{args: "own-files 1", gh: push(), own: own, verdict: "saved v"}, {args: "own-files 2", gh: push(), own: own}}})
 	})
 
 	// Who may write the cache, a root process that outlives its job, and a Drain
-	// that starts while the cache is being cleaned up; the last Pool looks at
-	// what that one saved.
+	// that starts while the disk is being prepared; the last Pool looks at what
+	// that one saved.
 	t.Run("rules", func(t *testing.T) {
 		cache := &pool.CacheConfig{Dir: dir(t, "rules"), MinGrowth: 20 << 20}
 		const base = "base=intact,"

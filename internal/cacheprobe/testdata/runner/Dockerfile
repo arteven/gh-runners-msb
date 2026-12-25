@@ -9,6 +9,6 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       git jq unzip python3 python3-venv python3-yaml && rm -rf /var/lib/apt/lists/*
 COPY --chown=runner:runner project /opt/probe/project
 COPY --chown=runner:runner actions /opt/probe/actions
-COPY --chmod=755 job.sh action.py /opt/probe/
+COPY --chmod=755 job.sh action.py trim.py /opt/probe/
 COPY --chmod=755 run.sh /home/runner/run.sh
 USER runner
