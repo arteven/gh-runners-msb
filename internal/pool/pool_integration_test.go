@@ -163,6 +163,7 @@ func TestOneSlotFullLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var out, errOut syncBuf
+	logOnFailure(t, &out, &errOut)
 	// Missing on purpose: Run must create it 0700.
 	logRoot := filepath.Join(t.TempDir(), "logs")
 	done := make(chan error, 1)
@@ -336,6 +337,7 @@ func TestSelfTestFailureStopsThePool(t *testing.T) {
 	id := identity.NewPool("integration-install", "github.com/o/bad", "msb-docker")
 
 	var out, errOut syncBuf
+	logOnFailure(t, &out, &errOut)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	logRoot := filepath.Join(t.TempDir(), "logs")
@@ -428,6 +430,7 @@ func TestCleanupRemovesOnlyThisPoolsLeftovers(t *testing.T) {
 	nameB, regB := seedLeftover(t, sandboxes, gh, b, 1)
 
 	var out, errOut syncBuf
+	logOnFailure(t, &out, &errOut)
 	cfg := pool.Config{
 		Label: "msb-docker", Repo: "o/r", Identity: a, GitHub: gh, Backend: backend, Sandboxes: sandboxes,
 		StateDir: t.TempDir(), Out: &out, Err: &errOut,
@@ -479,6 +482,7 @@ func TestStartupCleanupAndLock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var out, errOut syncBuf
+	logOnFailure(t, &out, &errOut)
 	cfg := pool.Config{
 		Slots: 1, Label: "msb-docker", Repo: "o/startup", Identity: id, Image: testImage,
 		GitHub: gh, Backend: backend, Sandboxes: sandboxes, Out: &out, Err: &errOut,
@@ -547,6 +551,17 @@ func TestStartupCleanupAndLock(t *testing.T) {
 	}
 }
 
+// logOnFailure shows what the Pool printed when the test failed: a Pool that
+// stopped early otherwise looks like a timeout.
+func logOnFailure(t *testing.T, out, errOut *syncBuf) {
+	t.Helper()
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("Pool output:\n%s\nPool errors:\n%s", out, errOut)
+		}
+	})
+}
+
 // syncBuf is a bytes.Buffer safe for the Pool to write while the test reads.
 type syncBuf struct {
 	mu  sync.Mutex
@@ -578,6 +593,7 @@ func TestRefreshWithoutCachedImageFailsStartup(t *testing.T) {
 	id := identity.NewPool("integration-install", "github.com/o/absent", "msb-docker")
 
 	var out, errOut syncBuf
+	logOnFailure(t, &out, &errOut)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	err := pool.Run(ctx, pool.Config{

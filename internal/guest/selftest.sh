@@ -19,13 +19,15 @@ else
   fail 'docker info as runner'
 fi
 
-if curl -fsS -o /dev/null --max-time 20 https://api.github.com; then
+# Without -f: any HTTP answer means GitHub was reached. It often answers 403 to an
+# address that has used up its anonymous requests.
+if curl -sS -o /dev/null --max-time 20 https://api.github.com; then
   pass 'api.github.com reachable'
 else
   fail 'api.github.com reachable'
 fi
 
-# Without -f: any HTTP answer at all means the endpoint was reached.
+# Without -f here too.
 if curl -sS -o /dev/null --max-time 3 http://169.254.169.254/ 2>/dev/null; then
   fail 'metadata endpoint reachable: network policy not enforced'
 else

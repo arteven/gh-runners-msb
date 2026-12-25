@@ -33,6 +33,7 @@ func resilienceSetup(t *testing.T, repo string) (pool.Config, *microsandbox.Sand
 	gh := &githubtest.Fake{}
 	id := identity.NewPool("integration-install", "github.com/"+repo, "msb-docker")
 	var out, errOut syncBuf
+	logOnFailure(t, &out, &errOut)
 	cfg := pool.Config{
 		LogDir: filepath.Join(t.TempDir(), "logs"),
 		Slots:  1, Label: "msb-docker", Repo: repo, Identity: id, Image: testImage,
