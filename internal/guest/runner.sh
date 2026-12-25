@@ -37,6 +37,7 @@ if kill -0 "$runner_pid" 2>/dev/null; then
   cat /tmp/dockerd.log
   exit 1
 fi
-# Never changes the Runner's exit status.
-[ -z "$cache_dir" ] || cache_finish
+# `|| true` also turns `set -e` off inside, so a failing cleanup command neither
+# stops the rest nor changes the Runner's exit status.
+[ -z "$cache_dir" ] || cache_finish || true
 exit "$status"
