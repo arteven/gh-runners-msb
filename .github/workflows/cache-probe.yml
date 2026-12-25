@@ -27,6 +27,13 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check the Gradle wrapper against Gradle's published checksum
+        working-directory: internal/cacheprobe/testdata/runner/project/gradle/gradle/wrapper
+        run: |
+          set -euo pipefail
+          want=$(curl -fsSL --retry 3 https://services.gradle.org/distributions/gradle-8.14.3-wrapper.jar.sha256)
+          echo "$want  gradle-wrapper.jar" | sha256sum -c -
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
