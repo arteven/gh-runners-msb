@@ -38,6 +38,7 @@ cache_home=(
   .cache/ms-playwright .cache/puppeteer .cache/Cypress .cache/electron
   _work/_tool                    # what setup-node, setup-go and so on download
 )
+docker_args=()
 cache_mounts=() # what is mounted, in order; cache_finish unmounts it
 # cache_bind mounts folder $1 of the cache disk at $2. Both must exist.
 cache_bind() { sudo mount --bind "$cache_dir/$1" "$2" && cache_mounts+=("$2"); }
@@ -56,14 +57,14 @@ cache_git_restore() {
 }
 cache_mount() {
   local d
-  sudo mkdir -p "$cache_dir/docker/containers" "$cache_dir/docker/volumes" /var/lib/docker &&
-    cache_bind docker /var/lib/docker || return 1
-  # A container's environment, logs and volumes can hold secrets, so they stay on
-  # the root disk, which goes with the Runner.
-  for d in containers volumes; do
-    sudo mkdir -p "/var/lib/gh-runners-msb/$d" &&
-      sudo mount --bind "/var/lib/gh-runners-msb/$d" "/var/lib/docker/$d" && cache_mounts+=("/var/lib/docker/$d") || return 1
-  done
+  sudo mkdir -p "$cache_dir/docker" /var/lib/docker && cache_bind docker /var/lib/docker || return 1
+  # Docker's newer image store keeps images in one database with the environment
+  # of every container that ever ran, secrets included. The classic store keeps
+  # them apart, so that cache_finish can keep only the images. A daemon.json that
+  # sets features itself is left alone: dockerd refuses both.
+  if dockerd --help 2>/dev/null | grep -- '--feature ' >/dev/null && ! grep -qs '"features"' /etc/docker/daemon.json; then
+    docker_args+=(--feature containerd-snapshotter=false)
+  fi
   for d in "${cache_home[@]}"; do
     # The mount point is made as runner, so that its parents are not root's.
     if ! mkdir -p "/home/runner/$d" || [ -n "$(ls -A "/home/runner/$d")" ]; then
@@ -96,7 +97,7 @@ if [ -n "$cache_dir" ]; then
   echo "cache: at start: $(df -h --output=used,size "$cache_dir" | tail -n 1 | xargs) (used, size)"
 fi
 export DOCKER_HOST=unix:///var/run/docker.sock
-sudo dockerd --host="$DOCKER_HOST" --group=docker >/tmp/dockerd.log 2>&1 &
+sudo dockerd --host="$DOCKER_HOST" --group=docker "${docker_args[@]}" >/tmp/dockerd.log 2>&1 &
 daemon_pid=$!
 runner_pid=''
 cleanup() {
