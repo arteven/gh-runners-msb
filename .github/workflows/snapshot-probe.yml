@@ -1,0 +1,66 @@
+# PROBE for #62, throwaway, never merge. See internal/snapshotprobe.
+name: Snapshot probe
+
+on:
+  push:
+    branches: [claude/snapshot-probe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snapshot-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Snapshots, sandboxes and the image cache all live in MSB_HOME, so it goes
+      # on the disk with more room. The path is short: msb puts sockets under it.
+      - name: Disk space
+        run: |
+          set -euo pipefail
+          df -hT / /mnt
+          free() { df --output=avail -m "$1" | tail -n 1 | tr -d ' '; }
+          if [ "$(free /)" -lt 40000 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          fi
+          if mountpoint -q /mnt && [ "$(free /mnt)" -gt "$(free /)" ]; then
+            sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/msb
+            echo "MSB_HOME=/mnt/msb" >> "$GITHUB_ENV"
+          fi
+          df -hT / /mnt
+
+      - name: Base Runner image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v=$(gh api repos/actions/runner/releases/latest --jq .tag_name)
+          docker build --build-arg "RUNNER_VERSION=${v#v}" -t runner-base:probe image/
+          docker save -o "$RUNNER_TEMP/base.tar" runner-base:probe
+          docker image rm runner-base:probe
+          docker builder prune -af
+
+      - name: Probe
+        env:
+          PROBE_IMAGE_TAR: ${{ runner.temp }}/base.tar
+        run: go test -tags snapshotprobe -count=1 -timeout 48m -v ./internal/snapshotprobe/
