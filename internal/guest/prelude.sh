@@ -13,13 +13,25 @@ if [ "$docker_loop_mib" -gt 0 ]; then
   fi
   echo "docker storage: ${docker_loop_mib} MiB loop-mounted ext4 at /var/lib/docker"
 fi
+# $2 is where the PROTOTYPE cache disk (up --cache) is mounted; empty or unset
+# without it. Docker's data and npm's cache then live on that disk.
+cache_dir="${2:-}"
+if [ -n "$cache_dir" ]; then
+  if ! { sudo mkdir -p "$cache_dir/docker" "$cache_dir/npm" /var/lib/docker /home/runner/.npm &&
+         sudo chown runner: "$cache_dir/npm" /home/runner/.npm &&
+         sudo mount --bind "$cache_dir/docker" /var/lib/docker &&
+         sudo mount --bind "$cache_dir/npm" /home/runner/.npm; }; then
+    echo 'cache: could not bind-mount the cache disk'; exit 1
+  fi
+  echo "cache: at start: $(df -h --output=used,size "$cache_dir" | tail -n 1 | xargs) (used, size)"
+fi
 export DOCKER_HOST=unix:///var/run/docker.sock
 sudo dockerd --host="$DOCKER_HOST" --group=docker >/tmp/dockerd.log 2>&1 &
 daemon_pid=$!
 runner_pid=''
 cleanup() {
   [ -z "$runner_pid" ] || kill "$runner_pid" 2>/dev/null || true
-  sudo kill "$daemon_pid" 2>/dev/null || true
+  [ -z "$daemon_pid" ] || sudo kill "$daemon_pid" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT

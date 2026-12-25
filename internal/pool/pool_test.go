@@ -241,7 +241,7 @@ func drainFixture(t *testing.T, gh github.Port) (p *runner, out, errOut *bytes.B
 		con:       &console{out: out, err: errOut, now: time.Now},
 		stopDrain: func() {},
 	}
-	if !p.track(1, 1, func() { *idleCancelled = true }) || !p.track(2, 2, func() { *busyCancelled = true }) {
+	if p.track(1, 1, noCache, func() { *idleCancelled = true }) != nil || p.track(2, 2, noCache, func() { *busyCancelled = true }) != nil {
 		t.Fatal("track refused before any Drain")
 	}
 	return p, out, errOut, idleCancelled, busyCancelled
@@ -269,8 +269,8 @@ func TestDrainRemovesIdleRunnersAndLeavesBusyOnes(t *testing.T) {
 	if want := "draining: 1 jobs running; Ctrl-C again to cancel them"; !strings.Contains(out.String(), want) {
 		t.Errorf("stdout lacks %q:\n%s", want, out.String())
 	}
-	if p.track(3, 3, func() {}) {
-		t.Error("track after a Drain = true, want false")
+	if err := p.track(3, 3, noCache, func() {}); err != errDraining {
+		t.Errorf("track after a Drain = %v, want errDraining", err)
 	}
 }
 
