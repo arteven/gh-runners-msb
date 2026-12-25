@@ -1,5 +1,5 @@
-# PROBE for #62, throwaway, never merge. See internal/snapshotprobe.
-name: Snapshot probe
+# PROBE for #62, throwaway, never merge. See internal/cacheprobe.
+name: Cache probe
 
 on:
   push:
@@ -9,13 +9,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: snapshot-probe
+  group: cache-probe
   cancel-in-progress: true
 
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 42
     env:
       CGO_ENABLED: "1"
     steps:
@@ -33,7 +33,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      # Snapshots, sandboxes and the image cache all live in MSB_HOME, so it goes
+      # Sandboxes and the msb images live in MSB_HOME, the cache in PROBE_DIR; both go
       # on the disk with more room. The path is short: msb puts sockets under it.
       - name: Disk space
         run: |
@@ -44,23 +44,27 @@ jobs:
             sudo rm -rf /usr/local/lib/android /usr/share/dotnet
           fi
           if mountpoint -q /mnt && [ "$(free /mnt)" -gt "$(free /)" ]; then
-            sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/msb
+            sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/msb /mnt/probe
             echo "MSB_HOME=/mnt/msb" >> "$GITHUB_ENV"
+            echo "PROBE_DIR=/mnt/probe" >> "$GITHUB_ENV"
+          else
+            echo "PROBE_DIR=$HOME/probe" >> "$GITHUB_ENV"
           fi
           df -hT / /mnt
 
-      - name: Base Runner image
+      - name: Runner image with the stand-in run.sh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           v=$(gh api repos/actions/runner/releases/latest --jq .tag_name)
           docker build --build-arg "RUNNER_VERSION=${v#v}" -t runner-base:probe image/
-          docker save -o "$RUNNER_TEMP/base.tar" runner-base:probe
-          docker image rm runner-base:probe
+          docker build --build-arg BASE=runner-base:probe -t runner:probe internal/cacheprobe/testdata/runner
+          docker save -o "$RUNNER_TEMP/probe.tar" runner:probe
+          docker image rm runner:probe runner-base:probe
           docker builder prune -af
 
       - name: Probe
         env:
-          PROBE_IMAGE_TAR: ${{ runner.temp }}/base.tar
-        run: go test -tags snapshotprobe -count=1 -timeout 48m -v ./internal/snapshotprobe/
+          PROBE_IMAGE_TAR: ${{ runner.temp }}/probe.tar
+        run: go test -tags cacheprobe -count=1 -timeout 36m -v ./internal/cacheprobe/
