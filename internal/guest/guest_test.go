@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -111,7 +112,8 @@ func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
 		dir := t.TempDir()
 		for name, body := range map[string]string{
 			"docker": `[ "$1" = info ]`, // everything but `docker info` fails
-			"sudo":   `case "$1" in dockerd) exec sleep 60 ;; kill) shift; kill "$@" ;; esac`,
+			"sudo": `case "$1" in dockerd) exec sleep 60 ;; kill) shift; kill "$@" ;;
+				mount) echo "$4" >>` + dir + `/mounts ;; umount) echo "$3" >>` + dir + `/umounts ;; esac`,
 			"df":     "echo 1 2",
 			"run.sh": fmt.Sprintf("exit %d", want),
 		} {
@@ -131,6 +133,17 @@ func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
 		}
 		if !strings.Contains(string(out), "cache: disk unmounted") {
 			t.Errorf("cleanup did not finish:\n%s", out)
+		}
+		// A folder left mounted keeps the disk busy, and it is then never saved.
+		lines := func(name string) []string {
+			b, _ := os.ReadFile(filepath.Join(dir, name))
+			return strings.Fields(string(b))
+		}
+		mounts := append([]string{dir + "/cache"}, lines("mounts")...)
+		umounts := lines("umounts")
+		slices.Reverse(umounts)
+		if len(mounts) < 10 || !slices.Equal(mounts, umounts) {
+			t.Errorf("mounted %q\nunmounted, last first: %q", mounts, umounts)
 		}
 	}
 }

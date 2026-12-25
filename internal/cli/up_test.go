@@ -171,3 +171,19 @@ func TestPlaceCache(t *testing.T) {
 		t.Errorf("local: %q, %v", c.Dir, err)
 	}
 }
+
+func TestPublicRule(t *testing.T) {
+	for _, tc := range []struct {
+		o    upOptions
+		want publicRule
+	}{
+		{upOptions{}, publicRefuse},
+		{upOptions{allowPublic: true}, publicAllow},
+		{upOptions{cache: &pool.CacheConfig{}}, publicNoCache},
+		{upOptions{cache: &pool.CacheConfig{}, allowPublic: true}, publicNoCache},
+	} {
+		if got := publicRuleFor(tc.o); got != tc.want {
+			t.Errorf("cache %v, allowPublic %v: rule = %d, want %d", tc.o.cache != nil, tc.o.allowPublic, got, tc.want)
+		}
+	}
+}

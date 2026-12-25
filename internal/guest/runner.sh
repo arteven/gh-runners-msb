@@ -2,7 +2,7 @@
 # the job is over. Best effort: the host checks that the disk was unmounted
 # cleanly before it saves it, so a failure here only costs the save.
 cache_finish() {
-  local i ids
+  local i ids m n
   ids=$(docker ps -aq) && [ -z "$ids" ] || docker rm -f -v $ids >/dev/null
   docker volume prune -af >/dev/null
   docker network prune -f >/dev/null
@@ -11,9 +11,13 @@ cache_finish() {
   if [ -d "/proc/$daemon_pid" ]; then echo 'cache: dockerd did not stop'; return; fi
   daemon_pid=''
   rm -rf /home/runner/.npm/_logs
+  # What a job downloaded with sudo would be unusable to runner in later jobs.
+  sudo find "$cache_dir/home" ! -user runner -exec chown -h runner: {} +
   echo "cache: at end: $(df -h --output=used,size "$cache_dir" | tail -n 1 | xargs) (used, size)"
   sync
-  for m in /var/lib/docker /home/runner/.npm "$cache_dir"; do
+  cache_mounts=("$cache_dir" "${cache_mounts[@]}")
+  for ((n=${#cache_mounts[@]}-1; n>=0; n--)); do
+    m=${cache_mounts[n]}
     for ((i=0; i<10; i++)); do sudo umount -R "$m" 2>/dev/null && break; sleep 1; done
     if ((i == 10)); then echo "cache: could not unmount $m"; sudo umount -R "$m"; return; fi
   done

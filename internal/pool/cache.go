@@ -18,8 +18,8 @@ import (
 )
 
 // PROTOTYPE: everything in this file is `up --cache`, local Backend only. Each
-// Runner gets a private copy of one saved disk with Docker's data and npm's
-// cache. After a trusted job on the default branch that added something, its
+// Runner gets a private copy of one saved disk with Docker's data and the
+// download folders of package managers (listed in guest/prelude.sh). After a trusted job on the default branch that added something, its
 // copy becomes the saved disk. Nothing here may stop the Pool: without a usable
 // cache a Runner gets the normal owned docker disk.
 

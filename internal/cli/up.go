@@ -90,7 +90,7 @@ To save flags, use a gh alias; extra arguments are appended:
 	f.StringVar(&memory, "memory", "4G", "memory per runner (e.g. 4G, 512MiB)")
 	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share")
 	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk")
-	f.BoolVar(&cache, "cache", false, "EXPERIMENTAL prototype, local Backend only: start runners with the Docker data and npm cache saved from earlier default-branch jobs (stored on --docker-disk)")
+	f.BoolVar(&cache, "cache", false, "EXPERIMENTAL prototype, local Backend only: start runners with the Docker data, packages and toolchains that earlier default-branch jobs downloaded (stored on --docker-disk); refused on public repositories")
 	f.StringVar(&cacheGrowth, "cache-min-growth", "100M", "with --cache: save only after a job that added at least this much")
 	f.DurationVar(&cacheGap, "cache-save-gap", 30*time.Minute, "with --cache: least time between two saves")
 	return cmd
@@ -166,6 +166,19 @@ func parseSizes(cpus int, memory, disk, dockerDisk string) (spec.Sizes, error) {
 	return spec.Sizes{CPUs: uint8(cpus), MemoryMiB: mem, DiskMiB: dsk, DockerMiB: dkr}, nil
 }
 
+// publicRuleFor is what `up` with these options does about a public repository.
+// --cache comes first: --allow-public-repo accepts that a fork's code runs, not
+// that it can read what earlier jobs left.
+func publicRuleFor(o upOptions) publicRule {
+	switch {
+	case o.cache != nil:
+		return publicNoCache
+	case o.allowPublic:
+		return publicAllow
+	}
+	return publicRefuse
+}
+
 type upOptions struct {
 	repo  string
 	slots int
@@ -225,11 +238,7 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 	}
 
 	gh := github.New(t.repo)
-	rule := publicRefuse
-	if o.allowPublic {
-		rule = publicAllow
-	}
-	if err := checkGitHub(ctx, gh, displayRepo(t.repo), rule); err != nil {
+	if err := checkGitHub(ctx, gh, displayRepo(t.repo), publicRuleFor(o)); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}

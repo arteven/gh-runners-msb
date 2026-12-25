@@ -26,14 +26,15 @@ func checkHost(r repository.Repository) error {
 type publicRule int
 
 const (
-	publicRefuse publicRule = iota // up without --allow-public-repo
-	publicAllow                    // up with --allow-public-repo
-	publicSkip                     // cleanup: it starts no Runner, so it is not checked
+	publicRefuse  publicRule = iota // up without --allow-public-repo
+	publicAllow                     // up with --allow-public-repo
+	publicSkip                      // cleanup: it starts no Runner, so it is not checked
+	publicNoCache                   // up with --cache: refused, with or without --allow-public-repo
 )
 
 // checkGitHub refuses to continue unless the token can see the repository,
-// belongs to an admin of it, and (under publicRefuse) the repository is not
-// public. repo is OWNER/REPO, for messages. Each refusal has its own message.
+// belongs to an admin of it, and (under publicRefuse and publicNoCache) the
+// repository is not public. repo is OWNER/REPO, for messages. Each refusal has its own message.
 // Admin is checked before public: the flag can't fix a missing admin right.
 func checkGitHub(ctx context.Context, gh github.Port, repo string, public publicRule) error {
 	info, err := gh.RepoInfo(ctx)
@@ -45,6 +46,10 @@ func checkGitHub(ctx context.Context, gh github.Port, repo string, public public
 	}
 	if !info.Admin {
 		return fmt.Errorf("you must be an admin of %s to register self-hosted runners", repo)
+	}
+	if info.Public && public == publicNoCache {
+		return fmt.Errorf("%s is a public repository: --cache is refused there, because a pull request from a fork "+
+			"could read everything in the cache", repo)
 	}
 	if info.Public && public == publicRefuse {
 		return fmt.Errorf("%s is a public repository: a pull request from a fork could run code on your machine "+

@@ -14,15 +14,49 @@ if [ "$docker_loop_mib" -gt 0 ]; then
   echo "docker storage: ${docker_loop_mib} MiB loop-mounted ext4 at /var/lib/docker"
 fi
 # $2 is where the PROTOTYPE cache disk (up --cache) is mounted; empty or unset
-# without it. Docker's data and npm's cache then live on that disk.
+# without it. Docker's data and the folders below then live on that disk.
 cache_dir="${2:-}"
+# Folders under /home/runner that package managers download into. Only download
+# caches: never a folder that also holds settings or credentials (~/.docker,
+# ~/.m2, ~/.cargo, ~/.nuget), because every later job can read the cache. What
+# is missing here is just downloaded again.
+cache_home=(
+  .npm
+  .cache/yarn .yarn/berry/cache  # Yarn 1; Yarn 2 and later
+  .local/share/pnpm/store
+  .bun/install/cache
+  .nuget/packages
+  go/pkg/mod
+  .cache/pip .cache/uv
+  .cargo/registry .cargo/git
+  .m2/repository
+  .gradle/caches .gradle/wrapper
+  _work/_tool                    # what setup-node, setup-go and so on download
+)
+cache_mounts=() # what is mounted, in order; cache_finish unmounts it
+# cache_bind mounts folder $1 of the cache disk at $2. Both must exist.
+cache_bind() { sudo mount --bind "$cache_dir/$1" "$2" && cache_mounts+=("$2"); }
+cache_mount() {
+  local d
+  sudo mkdir -p "$cache_dir/docker" /var/lib/docker && cache_bind docker /var/lib/docker || return 1
+  for d in "${cache_home[@]}"; do
+    # The mount point is made as runner, so that its parents are not root's.
+    mkdir -p "/home/runner/$d" && sudo mkdir -p "$cache_dir/home/$d" &&
+      sudo chown runner: "$cache_dir/home/$d" && cache_bind "home/$d" "/home/runner/$d" || return 1
+  done
+  # An image need not have apt.
+  command -v apt-get >/dev/null || return 0
+  for d in cache/apt/archives lib/apt/lists; do
+    sudo mkdir -p "$cache_dir/$d/partial" "/var/$d" && cache_bind "$d" "/var/$d" || return 1
+    # As apt makes it; the image's _apt user may have another ID than last time.
+    sudo chown _apt:root "$cache_dir/$d/partial" && sudo chmod 700 "$cache_dir/$d/partial" || return 1
+  done
+  # Docker's Ubuntu and Debian images tell apt to delete what it downloaded.
+  sudo rm -f /etc/apt/apt.conf.d/docker-clean &&
+    sudo bash -c 'printf "%s \"true\";\n" APT::Keep-Downloaded-Packages Binary::apt::APT::Keep-Downloaded-Packages >/etc/apt/apt.conf.d/99gh-runners-msb'
+}
 if [ -n "$cache_dir" ]; then
-  if ! { sudo mkdir -p "$cache_dir/docker" "$cache_dir/npm" /var/lib/docker /home/runner/.npm &&
-         sudo chown runner: "$cache_dir/npm" /home/runner/.npm &&
-         sudo mount --bind "$cache_dir/docker" /var/lib/docker &&
-         sudo mount --bind "$cache_dir/npm" /home/runner/.npm; }; then
-    echo 'cache: could not bind-mount the cache disk'; exit 1
-  fi
+  if ! cache_mount; then echo 'cache: could not bind-mount the cache disk'; exit 1; fi
   echo "cache: at start: $(df -h --output=used,size "$cache_dir" | tail -n 1 | xargs) (used, size)"
 fi
 export DOCKER_HOST=unix:///var/run/docker.sock
