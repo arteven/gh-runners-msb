@@ -63,6 +63,13 @@ To save flags, use a gh alias; extra arguments are appended:
 			if strings.TrimSpace(label) == "" {
 				return errors.New("--label must not be empty")
 			}
+			// The cache is on --docker-disk, so that needs more room. Given values win.
+			if cache && !cmd.Flags().Changed("disk") {
+				disk = cacheDisk
+			}
+			if cache && !cmd.Flags().Changed("docker-disk") {
+				dockerDisk = cacheDockerDisk
+			}
 			sizes, err := parseSizes(cpus, memory, disk, dockerDisk)
 			if err != nil {
 				return err
@@ -88,13 +95,19 @@ To save flags, use a gh alias; extra arguments are appended:
 	f.BoolVar(&allowPublic, "allow-public-repo", false, "allow a public repository (fork PRs could run code on your machine)")
 	f.IntVar(&cpus, "cpus", int(spec.Defaults.CPUs), "virtual CPUs per runner")
 	f.StringVar(&memory, "memory", "4G", "memory per runner (e.g. 4G, 512MiB)")
-	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share")
-	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk")
-	f.BoolVar(&cache, "cache", false, "EXPERIMENTAL prototype, local Backend only: start runners with the Docker data, packages and toolchains that earlier default-branch jobs downloaded (stored on --docker-disk); refused on public repositories")
+	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share; "+cacheDisk+" with --cache")
+	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk; "+cacheDockerDisk+" with --cache")
+	f.BoolVar(&cache, "cache", false, "EXPERIMENTAL prototype, local Backend only: start runners with the Docker data, packages, toolchains and git history that earlier default-branch jobs downloaded (stored on --docker-disk); refused on public repositories")
 	f.StringVar(&cacheGrowth, "cache-min-growth", "100M", "with --cache: save only after a job that added at least this much")
 	f.DurationVar(&cacheGap, "cache-save-gap", 30*time.Minute, "with --cache: least time between two saves")
 	return cmd
 }
+
+// Default --disk and --docker-disk with --cache.
+const (
+	cacheDisk       = "14G"
+	cacheDockerDisk = "10G"
+)
 
 // parseCache turns the prototype cache flags into a CacheConfig without its
 // Dir, which needs the Pool ID. It is nil when the cache is off.

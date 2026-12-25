@@ -16,6 +16,9 @@ type activeRunner struct {
 	cancel  context.CancelFunc // ends the guest script
 	deleted bool               // a sweep already deregistered it
 	cache   int64              // version its cache copy is based on, or noCache
+	// finishing is set once the job is over and only the cache is being cleaned
+	// up. GitHub has let go of the Runner by then, but it is not idle.
+	finishing bool
 }
 
 // registry is the Runners a Drain has to look at, and whether one has started.
@@ -56,6 +59,29 @@ func (p *runner) track(n int, id, cache int64, cancel context.CancelFunc) error 
 	return nil
 }
 
+// finishing records that the job of Slot n's Runner is over (up --cache).
+func (p *runner) finishing(n int) {
+	p.reg.mu.Lock()
+	defer p.reg.mu.Unlock()
+	if a := p.reg.active[n]; a != nil {
+		a.finishing = true
+	}
+}
+
+// removeDeleted ends the script of a, which GitHub has just let go of, unless
+// it is cleaning up after its job. It reports whether it did.
+func (p *runner) removeDeleted(a *activeRunner) bool {
+	p.reg.mu.Lock()
+	if a.finishing {
+		p.reg.mu.Unlock()
+		return false
+	}
+	a.deleted = true
+	p.reg.mu.Unlock()
+	a.cancel()
+	return true
+}
+
 // untrack forgets Slot n's Runner after its script returned. deleted reports
 // that a sweep already deregistered it, so the caller must not.
 func (p *runner) untrack(n int) (deleted bool) {
@@ -78,7 +104,8 @@ func (p *runner) isDraining() bool {
 // drain starts a Drain: nothing refills, and every tracked Runner is asked to
 // deregister. Only the DELETE status is trusted, never the runner list's busy
 // field: success means idle, so its script is cancelled and the Slot cleans up;
-// ErrBusy means a job is running, and the Slot waits for it. Any other error
+// ErrBusy means a job is running, and the Slot waits for it, as it does for a
+// Runner that is saving its cache after the job. Any other error
 // leaves the Runner running too, because a Runner not proven idle is never
 // killed; the second Ctrl-C is the way out.
 func (p *runner) drain() {
@@ -98,14 +125,10 @@ func (p *runner) drain() {
 		wg.Go(func() {
 			// The port applies its own 30 s timeout.
 			err := p.cfg.GitHub.DeleteRunner(context.Background(), a.id)
-			if err == nil {
-				p.reg.mu.Lock()
-				a.deleted = true
-				p.reg.mu.Unlock()
-				a.cancel()
+			if err == nil && p.removeDeleted(a) {
 				return
 			}
-			if !errors.Is(err, github.ErrBusy) {
+			if err != nil && !errors.Is(err, github.ErrBusy) {
 				p.con.warn(fmt.Sprintf("slot %d", n), "drain: could not tell whether runner %d is idle: %v; waiting for it (Ctrl-C again to cancel it)", a.id, err)
 			}
 			mu.Lock()
