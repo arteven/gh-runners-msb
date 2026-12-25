@@ -119,12 +119,15 @@ func TestPreparingTheCacheKeepsTheExitStatus(t *testing.T) {
 		{3, `[ "$1" = info ]`, false},
 		// A container that cannot be removed: what it wrote is still there.
 		{0, `[ "$1" != ps ] || echo id`, false},
+		// A container made after the containers were removed.
+		{0, `[ "$1" != network ] || touch made-late`, false},
 	} {
 		want := tc.want
 		dir := t.TempDir()
 		for name, body := range map[string]string{
 			"docker": tc.docker,
 			"sudo": `case "$1" in dockerd) exec sleep 60 ;; kill) shift; kill "$@" ;;
+				find) [[ "$2" != */layerdb/mounts ]] || [ ! -e made-late ] || echo id ;;
 				mount) echo "$4" >>` + dir + `/mounts ;; umount) echo "$3" >>` + dir + `/umounts ;; esac`,
 			"df":     "echo 1 2",
 			"run.sh": fmt.Sprintf("exit %d", want),

@@ -249,7 +249,7 @@ type runner struct {
 	logs      *runlog.Root
 	cache     *cachedisk.Store // nil without a usable cache
 
-	// reg is the Runners a Drain sweeps.
+	// reg is the running Runners, which a Drain or a save of the Cache sweeps.
 	reg registry
 
 	// bg tracks abandoned creates and their destroys, so a stop can wait for them.

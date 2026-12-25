@@ -21,7 +21,8 @@ type activeRunner struct {
 	finishing bool
 }
 
-// registry is the Runners a Drain has to look at, and whether one has started.
+// registry is the running Runners, for a Drain and for the replacement of idle
+// ones after a save of the Cache, and whether a Drain has started.
 // One mutex covers both, so a Slot either lands in the sweep's snapshot or
 // learns from track that the Drain has begun.
 type registry struct {
