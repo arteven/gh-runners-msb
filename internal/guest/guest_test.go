@@ -142,13 +142,24 @@ func TestScriptArgsPassTheLoopSizeAsAPositionalArgument(t *testing.T) {
 	}
 }
 
-// Failing to get the Cache ready must not turn a finished job into a
-// failed Runner. Runs the real script with stand-ins for docker, sudo and run.sh.
-func TestPreparingTheCacheKeepsTheExitStatus(t *testing.T) {
+// guestBash returns a bash that can run the guest scripts, as the Runner image's
+// can. The one that comes with macOS cannot.
+func guestBash(t *testing.T) string {
+	t.Helper()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("no bash")
 	}
+	if exec.Command(bash, "-c", "((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404))").Run() != nil {
+		t.Fatalf("%s is older than 4.4, which the guest scripts need; on macOS: brew install bash", bash)
+	}
+	return bash
+}
+
+// Failing to get the Cache ready must not turn a finished job into a
+// failed Runner. Runs the real script with stand-ins for docker, sudo and run.sh.
+func TestPreparingTheCacheKeepsTheExitStatus(t *testing.T) {
+	bash := guestBash(t)
 	for _, tc := range []struct {
 		want   int
 		docker string // stand-in; the prelude needs a working "docker info"
@@ -213,10 +224,7 @@ func TestPreparingTheCacheKeepsTheExitStatus(t *testing.T) {
 // The kept .git folder must hold the history and nothing else: the job's token
 // can be in its config, and every job of the Pool can read the cache.
 func TestCacheKeepsOnlyGitHistory(t *testing.T) {
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		t.Skip("no bash")
-	}
+	bash := guestBash(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
