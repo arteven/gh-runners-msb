@@ -51,33 +51,42 @@ cache_git_save() {
 # failure only costs the save. Whatever could leave a secret in a file on the disk
 # must return before that; the host erases what deleted files left behind.
 cache_finish() {
-  local i ids m n rustup=/home/runner/.cargo/bin/rustup
+  local i ids m n driver docker_dir="$cache_dir/docker" keep=() rustup=/home/runner/.cargo/bin/rustup
   echo 'cache: job over; preparing the disk' # guest.JobOver
   ids=$(docker ps -aq) && [ -z "$ids" ] || docker rm -f -v $ids >/dev/null
   # What a container wrote is on the disk until the container is gone.
   if ! ids=$(docker ps -aq) || [ -n "$ids" ]; then echo 'cache: could not remove the containers'; return; fi
   docker volume prune -af >/dev/null
   docker network prune -f >/dev/null
+  driver=$(docker info -f '{{.Driver}}')
   sudo kill "$daemon_pid"
   for ((i=0; i<60; i++)); do [ -d "/proc/$daemon_pid" ] || break; sleep 1; done
   if [ -d "/proc/$daemon_pid" ]; then echo 'cache: dockerd did not stop'; return; fi
   daemon_pid=''
   # Of Docker's data keep the images and the build cache (which needs engine-id),
   # and nothing about containers, volumes, networks or whatever else there is.
-  if ! sudo find "$cache_dir/docker" -mindepth 1 -maxdepth 1 ! -name image ! -name overlay2 ! -name buildkit ! -name engine-id \
-      -exec rm -rf --one-file-system {} +; then
+  # With another storage driver, which only an image's own daemon.json sets, those
+  # folders are incomplete without the rest, so nothing is kept.
+  if [ "$driver" = overlay2 ]; then keep=(! -name image ! -name overlay2 ! -name buildkit ! -name engine-id); fi
+  if ! sudo find "$docker_dir" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf --one-file-system {} +; then
     echo 'cache: could not remove what containers left'; return
+  fi
+  # A process the job left behind can have made a container since the check above.
+  if [ -n "$(sudo find "$docker_dir/image/overlay2/layerdb/mounts" -mindepth 1 2>/dev/null)" ]; then
+    echo 'cache: a container was made during the cleanup'; return
   fi
   cache_stop_users
   cache_git_save
-  rm -rf /home/runner/.npm/_logs
   # Tools a job installed itself would be in the way of installing them again:
   # keep only rustup with its links to itself, and Bun.
   if [ -e "$rustup" ]; then sudo find -L /home/runner/.cargo/bin -mindepth 1 -maxdepth 1 ! -samefile "$rustup" -exec rm -rf {} +
   else sudo find /home/runner/.cargo/bin -mindepth 1 -delete; fi
   sudo find /home/runner/.bun/bin -mindepth 1 ! -name bun ! -name bunx -delete
   # Not downloads: the default toolchain a job chose, and installed environments.
-  sudo rm -rf /home/runner/.rustup/settings.toml /home/runner/.cache/pypoetry/virtualenvs
+  # npm's logs can hold what a job typed.
+  if ! sudo rm -rf /home/runner/.rustup/settings.toml /home/runner/.cache/pypoetry/virtualenvs /home/runner/.npm/_logs; then
+    echo 'cache: could not remove settings and logs'; return
+  fi
   # What a job downloaded with sudo would be unusable to runner in later jobs.
   sudo find "$cache_dir/home" ! -user runner -exec chown -h runner: {} +
   echo "cache: at end: $(df -h --output=used,size "$cache_dir" | tail -n 1 | xargs) (used, size)"

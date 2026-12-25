@@ -155,7 +155,7 @@ The Pool keeps one saved disk with what earlier jobs downloaded. Every Runner st
 | apt | package lists and downloaded packages |
 | Toolchains | the runner's tool folder, where `actions/setup-node`, `actions/setup-go` and similar keep theirs, and `actions/setup-dotnet` through `DOTNET_INSTALL_DIR` |
 
-Anything else is downloaded again by every job. `node_modules` is not cached, and neither are submodules, other repositories and partial clones. The runner also downloads the code of the actions a job uses every time, about 0.5 to 2.4 MiB for each. A folder that already has files in the Runner image is used as it is and not cached.
+Anything else is downloaded again by every job. `node_modules` is not cached, and neither are submodules, other repositories and partial clones. The runner also downloads the code of the actions a job uses every time, about 0.5 to 2.4 MiB for each. A folder that already has files in the Runner image is used as it is and not cached. Docker's images are not cached if your image's own `daemon.json` chooses another storage driver than `overlay2`.
 
 With `--cache`, Docker uses its classic image store, which cannot hold images for several platforms at once. `~/.cargo/bin` is on every job's `PATH`, and a job starts with a `.git` folder in its otherwise empty workspace. The cached folders are mount points: a job can empty them but not delete them, so `go clean -modcache` and `rm -rf ~/.npm` fail with "resource busy".
 
@@ -170,7 +170,7 @@ A Runner's copy becomes the saved disk only when all of this holds:
 - The saved disk has not changed since that Runner started, so no job erases what another one added. The cache therefore fills up over a few runs.
 - The last save was at least `--cache-save-gap` ago.
 
-After a save, idle Runners are replaced so that they get the new copy. Containers, volumes and networks are removed before a save, and processes that a job left behind and that still use the cache are stopped. What deleted files contained is erased from the disk, though their names can remain; if that fails, nothing is saved. The cache starts over after 7 days, when `--docker-disk` or `--image` changes, or when a save would leave the disk over 80% full. If a Runner's copy cannot be made, it goes without. If a Runner fails with the cache, the next one in that Slot goes without; if that works and the cache fails again, the cache starts over.
+After a save, idle Runners are replaced so that they get the new copy. Containers, volumes and networks are removed before a save, and processes that a job left behind and that still use the cache are stopped. What deleted files contained is erased from the disk; if that fails, nothing is saved. In rare cases traces remain: names of deleted files, and old data in space that a kept file reserved but never wrote. The cache starts over after 7 days, when `--docker-disk` or `--image` changes, or when a save would leave the disk over 80% full. If a Runner's copy cannot be made, it goes without. If a Runner fails with the cache, the next one in that Slot goes without; if that works and the cache fails again, the cache starts over.
 
 What to watch in the output:
 

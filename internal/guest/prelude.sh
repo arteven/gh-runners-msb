@@ -62,7 +62,7 @@ cache_mount() {
   # of every container that ever ran, secrets included. The classic store keeps
   # them apart, so that cache_finish can keep only the images. A daemon.json that
   # sets features itself is left alone: dockerd refuses both.
-  if dockerd --help 2>/dev/null | grep -- '--feature ' >/dev/null && ! grep -qs '"features"' /etc/docker/daemon.json; then
+  if dockerd --help 2>/dev/null | grep -- '--feature ' >/dev/null && ! sudo grep -qs '"features"' /etc/docker/daemon.json; then
     docker_args+=(--feature containerd-snapshotter=false)
   fi
   for d in "${cache_home[@]}"; do
