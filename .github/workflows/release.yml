@@ -160,6 +160,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The tests run the guest scripts, which are written for the Runner image's
+      # bash; macOS comes with 3.2.
+      - name: Install a current bash
+        if: runner.os == 'macOS'
+        run: brew install bash
+
       - run: go vet ./...
 
       - run: go test ./...
