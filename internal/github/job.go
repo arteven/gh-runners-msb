@@ -11,7 +11,7 @@ import (
 	"github.com/cli/go-gh/v2/pkg/api"
 )
 
-// PROTOTYPE, used only by `up --cache`.
+// Used only by `up --cache`.
 
 // ErrJobNotFound is returned when GitHub lists no job for a Runner.
 var ErrJobNotFound = errors.New("no job found for the runner")

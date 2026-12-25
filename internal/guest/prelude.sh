@@ -13,7 +13,7 @@ if [ "$docker_loop_mib" -gt 0 ]; then
   fi
   echo "docker storage: ${docker_loop_mib} MiB loop-mounted ext4 at /var/lib/docker"
 fi
-# $2 is where the PROTOTYPE cache disk (up --cache) is mounted; empty or unset
+# $2 is where the Cache disk (up --cache) is mounted; empty or unset
 # without it. Docker's data and the folders below then live on that disk.
 cache_dir="${2:-}"
 # Folders under /home/runner that package managers download into. Only download

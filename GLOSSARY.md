@@ -36,6 +36,14 @@ _Avoid_: Context, provider, target
 The disk space one Runner may write, split into the Docker share and the workspace; on local the Runner image never counts against it. On remote the image has a fixed 2G allowance outside the budget, and any excess eats into it.
 _Avoid_: Disk size, root disk
 
+**Cache**:
+What earlier Trusted jobs of a Pool downloaded, saved on the host so that later Runners start with it. A Pool has at most one; every Runner works on a private copy of it, and starts without one if the copy cannot be made.
+_Avoid_: Snapshot, sticky disk, shared volume
+
+**Trusted job**:
+A job whose Runner's copy may become the Cache: it succeeded on a commit of the repository's default branch, for an event only someone with write access can cause. Every job of the Pool may read the Cache; only a Trusted job may change it.
+_Avoid_: Safe job, main job
+
 **Self-test**:
 One unregistered sandbox the Pool boots from the Runner image before filling any Slot, to prove a Runner can start there; if it fails, the Pool does not start.
 _Avoid_: Warmup, smoke test, canary

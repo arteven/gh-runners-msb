@@ -32,7 +32,7 @@ var (
 const JobOver = "cache: job over; cleaning up"
 
 // Run starts dockerd and the JIT runner in sb and blocks until the script
-// exits. cacheDir is where the prototype cache disk (up --cache) is mounted in
+// exits. cacheDir is where the Cache disk (up --cache) is mounted in
 // sb, or empty: Docker's data and package managers' downloads then live there,
 // with the .git folder of repo (OWNER/REPO), and the disk is unmounted once the
 // job is over. dockerLoopMiB > 0 makes the script loop-mount an ext4 file of that
@@ -87,7 +87,7 @@ func SelfTest(ctx context.Context, sb *microsandbox.Sandbox, dockerLoopMiB uint3
 }
 
 // FormatCache puts an empty ext4 filesystem on the image file at path in sb.
-// PROTOTYPE, for up --cache: it runs in a sandbox because a macOS host has no
+// It is for up --cache, and it runs in a sandbox because a macOS host has no
 // mkfs.ext4, while the Image contract guarantees it here.
 func FormatCache(ctx context.Context, sb *microsandbox.Sandbox, path string, out io.Writer) error {
 	h, err := sb.ExecStream(ctx, "sudo", []string{"-n", "mkfs.ext4", "-q", "-F", "-m", "0", path},

@@ -101,7 +101,7 @@ func TestScriptArgsPassTheLoopSizeAsAPositionalArgument(t *testing.T) {
 	}
 }
 
-// A failing cleanup of the prototype cache must not turn a finished job into a
+// A failing cleanup of the Cache must not turn a finished job into a
 // failed Runner. Runs the real script with stand-ins for docker, sudo and run.sh.
 func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
 	bash, err := exec.LookPath("bash")

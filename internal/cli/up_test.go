@@ -147,7 +147,7 @@ func TestParseCache(t *testing.T) {
 	growth, _ := f.GetString("cache-min-growth")
 	gap, _ := f.GetDuration("cache-save-gap")
 	c, err := parseCache(true, growth, gap)
-	if err != nil || c.MinGrowth != 100<<20 || c.SaveGap != 30*time.Minute {
+	if err != nil || c.MinGrowth != 10<<20 || c.SaveGap != 30*time.Minute {
 		t.Errorf("defaults = %+v, %v", c, err)
 	}
 	if _, err := parseCache(true, "x", gap); err == nil || !strings.Contains(err.Error(), "--cache-min-growth") {

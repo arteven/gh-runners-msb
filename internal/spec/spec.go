@@ -36,7 +36,7 @@ type Spec struct {
 	// made by the guest start-up script, rather than an owned disk volume.
 	DockerLoop bool
 	// CacheImage is the host path of this Runner's private copy of the
-	// prototype cache disk (up --cache, local only). It is mounted at CacheMount
+	// Cache disk (up --cache, local only). It is mounted at CacheMount
 	// instead of the owned docker volume. Empty: no cache.
 	CacheImage  string
 	Labels      map[string]string
@@ -44,7 +44,7 @@ type Spec struct {
 	Ephemeral   bool
 }
 
-// CacheMount is where the prototype cache disk is mounted in a Runner.
+// CacheMount is where the Cache disk is mounted in a Runner.
 const CacheMount = "/mnt/gh-runners-msb-cache"
 
 // Local is the spec for a Runner on the local Backend: root is the disk minus

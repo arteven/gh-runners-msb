@@ -18,13 +18,14 @@ import (
 	"github.com/arteven/gh-runners-msb/internal/guest"
 )
 
-// PROTOTYPE: everything in this file is `up --cache`, local Backend only. Each
-// Runner gets a private copy of one saved disk with Docker's data and the
-// download folders of package managers (listed in guest/prelude.sh). After a trusted job on the default branch that added something, its
+// Everything in this file is `up --cache`, experimental and local Backend only
+// (ADR-0005). Each Runner gets a private copy of one saved disk with Docker's
+// data, the download folders of package managers and the repository's history
+// (listed in guest/prelude.sh). After a Trusted job that added something, its
 // copy becomes the saved disk. Nothing here may stop the Pool: without a usable
-// cache a Runner gets the normal owned docker disk.
+// Cache a Runner gets the normal owned docker disk.
 
-// CacheConfig turns the prototype cache on.
+// CacheConfig turns the Cache on.
 type CacheConfig struct {
 	Dir       string        // this Pool's cache directory
 	MinGrowth int64         // bytes a job must add before its disk is saved
@@ -64,7 +65,7 @@ func (p *runner) openCache(ctx context.Context) {
 	p.reg.mu.Lock()
 	p.reg.cacheVersion = st.Version
 	p.reg.mu.Unlock()
-	p.con.info("pool", "cache (experimental prototype): %s; in %s", describeState(st), store.Dir())
+	p.con.info("pool", "cache (experimental): %s; in %s", describeState(st), store.Dir())
 }
 
 // formatCache makes an empty ext4 image in a one-off, unregistered sandbox

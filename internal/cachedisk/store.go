@@ -1,4 +1,4 @@
-// Package cachedisk is a PROTOTYPE: the host side of `up --cache`. A Store
+// Package cachedisk is the host side of `up --cache` (ADR-0005). A Store
 // keeps one Pool's saved cache disk (a raw ext4 image) and hands every Runner a
 // private copy of it. It knows nothing about jobs: whether a copy may become
 // the saved disk is the caller's decision.

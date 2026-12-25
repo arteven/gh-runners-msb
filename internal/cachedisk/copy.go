@@ -12,7 +12,7 @@ import (
 )
 
 // Copy says how a Runner's private copy was made. Its speed is one of the
-// things this prototype is meant to measure.
+// things to watch while --cache is experimental.
 type Copy struct {
 	Method   string // "reflink" or "sparse copy"
 	Bytes    int64  // blocks the source occupies on the host

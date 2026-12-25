@@ -57,7 +57,7 @@ type Config struct {
 	// and Run waits for busy ones. A nil channel never drains. Cancelling Run's
 	// context instead is the kill: running jobs are cancelled too.
 	Drain <-chan struct{}
-	// Cache turns on the PROTOTYPE cache disk (see cache.go). Nil: off. Local
+	// Cache turns on the Cache (see cache.go). Nil: off. Local
 	// Backend only.
 	Cache *CacheConfig
 
@@ -377,7 +377,7 @@ type attempt struct {
 	err  error
 	dir  string   // the Runner's log directory; empty if none was made
 	tail []string // the last lines of its host.log
-	// cached is whether the Runner had a copy of the prototype cache.
+	// cached is whether the Runner had a copy of the Cache.
 	cached bool
 }
 
@@ -400,7 +400,7 @@ func (p *runner) reportFailure(who string, res attempt, delay time.Duration, fir
 // iterate is one Runner's life: create, register, run, copy out diagnostics,
 // destroy, deregister. ctx ends on a Drain and abandons the create and skips
 // the JIT; kill ends the running job.
-// useCache is whether to try the prototype cache, when the Pool has one.
+// useCache is whether to try the Cache, when the Pool has one.
 func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache bool) attempt {
 	name := p.cfg.Identity.RunnerName(n)
 

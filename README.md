@@ -106,7 +106,7 @@ The repository comes from `-R [HOST/]OWNER/REPO`, else `GH_REPO`, else the curre
 | `--image` | `ghcr.io/arteven/gh-runners-msb:1` | Runner image; the default is refreshed at every start, see [Runner images](#runner-images) |
 | `--allow-public-repo` | off | allow a public repository |
 | `--cache` | off | experimental, local Backend and private repositories only; see [Cache](#cache-experimental) |
-| `--cache-min-growth` | `100M` | with `--cache`: save only after a job that added at least this much |
+| `--cache-min-growth` | `10M` | with `--cache`: save only after a job that added at least this much |
 | `--cache-save-gap` | `30m` | with `--cache`: least time between two saves |
 
 Sizes are an integer plus `M`, `G` or `T`, with an optional `B` or `iB`, case-insensitive and always binary: `4G` = `4GiB` = `4gb`.
@@ -131,7 +131,7 @@ Runners are named `msb-gh-<pool>-<slot>-<8 hex>`.
 
 ## Cache (experimental)
 
-`up --cache` is a prototype, for the local Backend only. It may change or go away.
+`up --cache` is experimental, for the local Backend only. It may change or go away.
 
 ```
 gh runners-msb up --cache
@@ -268,7 +268,7 @@ Maintainers: see [docs/releasing.md](docs/releasing.md).
 
 ## Security
 
-**What the microVM protects.** Each job runs in its own microVM, which takes one job and is then destroyed (24 hours at most). No job sees another job's state, unless you turn on `--cache` (below). Your `gh` token never enters a microVM. The single-use JIT config enters only through stdin, and the Pool injects no environment variables or secrets.
+**What the microVM protects.** Each job runs in its own microVM, which takes one job and is then destroyed (24 hours at most). No job sees another job's state, unless you turn on `--cache` (below). Your `gh` token never enters a microVM. The single-use JIT config enters only through stdin, and the Pool injects no secrets, and no environment variables except `DOTNET_INSTALL_DIR` and a longer `PATH` with `--cache`.
 
 **What the network policy protects.** A Runner can reach the public internet only. Loopback, private ranges (including other Runners and your LAN), link-local addresses, the cloud metadata endpoint, the host and multicast are blocked on both Backends. DNS goes only to the gateway resolver. The Self-test proves this by failing to reach `169.254.169.254`. **Not protected:** public egress is open, so a job can send out whatever it can read.
 
