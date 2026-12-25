@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -331,12 +332,28 @@ func (p *runner) cacheChanged() {
 
 // removeIdle deregisters a and ends its script if GitHub lets go of it.
 func (p *runner) removeIdle(a *activeRunner) bool {
-	if p.cfg.GitHub.DeleteRunner(context.Background(), a.id) != nil {
-		return false
+	return p.cfg.GitHub.DeleteRunner(context.Background(), a.id) == nil && p.removeDeleted(a)
+}
+
+// lineWatch passes everything on to w and calls seen when a line equals line.
+type lineWatch struct {
+	w    io.Writer
+	line string
+	seen func()
+	part []byte // the start of the current line, no longer than needed
+}
+
+func (l *lineWatch) Write(b []byte) (int, error) {
+	for _, c := range b {
+		switch {
+		case c == '\n':
+			if string(bytes.TrimSuffix(l.part, []byte("\r"))) == l.line {
+				l.seen()
+			}
+			l.part = l.part[:0]
+		case len(l.part) < len(l.line)+2:
+			l.part = append(l.part, c)
+		}
 	}
-	p.reg.mu.Lock()
-	a.deleted = true
-	p.reg.mu.Unlock()
-	a.cancel()
-	return true
+	return l.w.Write(b)
 }

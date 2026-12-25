@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -312,5 +313,46 @@ func TestRunWithADrainAlreadyRequestedStopsCleanly(t *testing.T) {
 	if !strings.Contains(out.String(), "draining: 0 jobs running") || strings.Contains(out.String(), "self-test") ||
 		strings.Contains(out.String(), "Maintaining") || strings.Contains(out.String(), "backend:") {
 		t.Errorf("unexpected output:\n%s", out.String())
+	}
+}
+
+// Once its job is over GitHub no longer knows a Runner, so deleting it succeeds,
+// but it is still saving its cache.
+func TestSweepsLeaveARunnerThatSavesItsCacheAlone(t *testing.T) {
+	p, out, _, firstCancelled, secondCancelled := drainFixture(t, &githubtest.Fake{})
+	p.finishing(1)
+
+	if p.removeIdle(p.reg.active[1]) || *firstCancelled {
+		t.Error("removeIdle ended a Runner that saves its cache")
+	}
+	p.drain()
+	if *firstCancelled || !*secondCancelled {
+		t.Errorf("cancelled finishing=%v idle=%v, want false/true", *firstCancelled, *secondCancelled)
+	}
+	if !strings.Contains(out.String(), "draining: 1 jobs running") {
+		t.Errorf("the finishing Runner is not counted:\n%s", out.String())
+	}
+	if p.untrack(1) {
+		t.Error("untrack = true: the save would be skipped")
+	}
+}
+
+func TestLineWatch(t *testing.T) {
+	for in, want := range map[string]int{
+		"a\nMARK\nb\n": 1, "MARK\r\n": 1, "xMARK\nMARKx\nMARK": 0, "MARK\nMARK\n": 2, strings.Repeat("x", 99) + "\nMARK\n": 1,
+	} {
+		for _, size := range []int{1, 3, 100} {
+			var out bytes.Buffer
+			got := 0
+			w := &lineWatch{w: &out, line: "MARK", seen: func() { got++ }}
+			for chunk := range slices.Chunk([]byte(in), size) {
+				if n, err := w.Write(chunk); n != len(chunk) || err != nil {
+					t.Fatalf("Write = %d, %v", n, err)
+				}
+			}
+			if got != want || out.String() != in {
+				t.Errorf("%q in chunks of %d: seen %d times, want %d; passed on %q", in, size, got, want, out.String())
+			}
+		}
 	}
 }

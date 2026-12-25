@@ -172,6 +172,22 @@ func TestPlaceCache(t *testing.T) {
 	}
 }
 
+func TestCacheRaisesTheDefaultSizes(t *testing.T) {
+	for args, want := range map[string]string{
+		"--cache --disk 5G":                  "--docker-disk (10G) must be smaller than --disk (5G)",
+		"--cache --docker-disk 20G":          "--docker-disk (20G) must be smaller than --disk (14G)",
+		"--docker-disk 6G":                   "--docker-disk (6G) must be smaller than --disk (5G)",
+		"--cache --disk 5G --docker-disk 5G": "--docker-disk (5G) must be smaller than --disk (5G)",
+	} {
+		cmd := newUpCmd()
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs(append([]string{"-R", "o/r"}, strings.Fields(args)...))
+		if err := cmd.Execute(); err == nil || err.Error() != want {
+			t.Errorf("%s: err = %v, want %q", args, err, want)
+		}
+	}
+}
+
 func TestPublicRule(t *testing.T) {
 	for _, tc := range []struct {
 		o    upOptions

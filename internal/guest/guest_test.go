@@ -123,13 +123,16 @@ func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
 		}
 		// Keep the script inside dir.
 		script := strings.NewReplacer("/tmp/dockerd.log", dir+"/dockerd.log", "/home/runner", dir).Replace(runnerScript)
-		cmd := exec.Command(bash, "-c", script, "gh-runners-msb", "0", dir+"/cache")
+		cmd := exec.Command(bash, "-c", script, "gh-runners-msb", "0", dir+"/cache", "o/r")
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
 		cmd.Stdin = strings.NewReader("jit\n")
 		out, _ := cmd.CombinedOutput()
 		if got := cmd.ProcessState.ExitCode(); got != want {
 			t.Errorf("exit status = %d, want %d\n%s", got, want, out)
+		}
+		if !strings.Contains(string(out), "\n"+JobOver+"\n") {
+			t.Errorf("the host is not told that the job is over:\n%s", out)
 		}
 		if !strings.Contains(string(out), "cache: disk unmounted") {
 			t.Errorf("cleanup did not finish:\n%s", out)
@@ -145,5 +148,77 @@ func TestCacheCleanupFailureKeepsTheExitStatus(t *testing.T) {
 		if len(mounts) < 10 || !slices.Equal(mounts, umounts) {
 			t.Errorf("mounted %q\nunmounted, last first: %q", mounts, umounts)
 		}
+	}
+}
+
+// The kept .git folder must hold the history and nothing else: the job's token
+// can be in its config, and every job of the Pool can read the cache.
+func TestCacheKeepsOnlyGitHistory(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	const setup = `
+set -euo pipefail
+sudo() { "$@"; }
+chown() { :; }
+commit() { git -c user.name=n -c user.email=e commit -q --allow-empty -m "$1"; }
+git init -q --bare up && git init -q a && (cd a && echo hi >f && git add f && commit one && git push -q ../up HEAD:refs/heads/main)
+ws=$HOME/_work/r/r; mkdir -p "$ws" cache
+cd "$ws" && git init -q . && git remote add origin "$url"
+git fetch -q --depth=1 "$HOME/up" main:refs/remotes/origin/main && git checkout -q --detach origin/main
+git config http.https://github.com/.extraheader 'AUTHORIZATION: basic SECRET'
+echo SECRET | tee .git/hooks/post-checkout .git/FETCH_HEAD >/dev/null
+mkdir -p .git/modules/m && echo SECRET >.git/modules/m/config
+cd "$HOME"; cache_dir=$HOME/cache cache_repo=O/R
+`
+	functions := func(s, from, to string) string {
+		i := strings.Index(s, from)
+		j := strings.Index(s, to)
+		if i < 0 || j < i {
+			t.Fatalf("no %q before %q", from, to)
+		}
+		return s[i:j]
+	}
+	run := func(t *testing.T, url, script string) string {
+		dir := t.TempDir()
+		code := functions(prelude, "cache_git_restore() {", "cache_mount() {") + functions(runnerTail, "cache_git_save() {", "# cache_finish leaves")
+		cmd := exec.Command(bash, "-c", strings.ReplaceAll(setup+code, "/home/runner", dir)+script)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "HOME="+dir, "url="+url, "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return string(out)
+	}
+	for _, url := range []string{"https://github.com/o/r", "https://github.com/O/r.git", "git@github.com:o/r.git"} {
+		t.Run(url, func(t *testing.T) {
+			// The next job: a new Runner with an empty workspace, then what
+			// actions/checkout does with a repository it finds there.
+			out := run(t, url, `
+cache_git_save
+if grep -rl SECRET cache; then echo leaked; fi
+rm -rf _work; cache_git_restore
+cd _work/r/r && test ! -e f
+git checkout -q --detach && git clean -ffdxq && git reset -q --hard HEAD && cat f
+git config --get remote.origin.url
+(cd ~/a && commit two && git push -q ../up HEAD:main)
+git fetch -q --depth=1 ~/up +main:refs/remotes/origin/main && git checkout -q --force refs/remotes/origin/main && git log -1 --format=%s && git fsck
+`)
+			if !strings.Contains(out, "hi\n"+url+"\ntwo\n") || strings.Contains(out, "leaked") {
+				t.Errorf("output:\n%s", out)
+			}
+		})
+	}
+	for _, url := range []string{"https://github.com/other/r", "https://x:SECRET@github.com/o/r"} {
+		t.Run(url, func(t *testing.T) {
+			if out := run(t, url, "cache_git_save; find cache"); strings.TrimSpace(out) != "cache" {
+				t.Errorf("kept something:\n%s", out)
+			}
+		})
 	}
 }

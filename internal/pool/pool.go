@@ -484,7 +484,8 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache 
 				ran = true
 				l.info("runner %s started", name)
 				began = time.Now()
-				code, runErr = guest.Run(runCtx, sb, jit.Encoded, p.dockerLoopMiB(), cacheDir, l.host)
+				out := &lineWatch{w: l.host, line: guest.JobOver, seen: func() { p.finishing(n) }}
+				code, runErr = guest.Run(runCtx, sb, jit.Encoded, p.dockerLoopMiB(), cacheDir, p.cfg.Repo, out)
 				deleted = p.untrack(n)
 				// Ask before destroy, which erases the evidence. Only for an
 				// abnormal end of the guest script, not for JIT or create errors.

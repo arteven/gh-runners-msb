@@ -27,17 +27,22 @@ var (
 	selfTestScript = prelude + selfTestTail
 )
 
+// JobOver is the line the Runner script prints with a cache, once the job is
+// over and before it cleans up the cache disk.
+const JobOver = "cache: job over; cleaning up"
+
 // Run starts dockerd and the JIT runner in sb and blocks until the script
 // exits. cacheDir is where the prototype cache disk (up --cache) is mounted in
-// sb, or empty: Docker's data and npm's cache then live there, and the disk is
-// unmounted once the job is over. dockerLoopMiB > 0 makes the script loop-mount an ext4 file of that
+// sb, or empty: Docker's data and package managers' downloads then live there,
+// with the .git folder of repo (OWNER/REPO), and the disk is unmounted once the
+// job is over. dockerLoopMiB > 0 makes the script loop-mount an ext4 file of that
 // size at /var/lib/docker first (remote Backend); 0 skips it. The JIT config is delivered through stdin only. Stdout and stderr of
 // the script go to out. It returns the script's exit code; err is set when the
 // exec itself failed or ctx ended.
-func Run(ctx context.Context, sb *microsandbox.Sandbox, jitConfig string, dockerLoopMiB uint32, cacheDir string, out io.Writer) (int, error) {
+func Run(ctx context.Context, sb *microsandbox.Sandbox, jitConfig string, dockerLoopMiB uint32, cacheDir, repo string, out io.Writer) (int, error) {
 	args := scriptArgs(runnerScript, dockerLoopMiB)
 	if cacheDir != "" {
-		args = append(args, cacheDir)
+		args = append(args, cacheDir, repo)
 	}
 	h, err := sb.ExecStream(ctx, "bash", args,
 		microsandbox.WithExecUser("runner"),
