@@ -1,6 +1,6 @@
 set -euo pipefail
 # Shared by the Runner and the Self-test, so the Self-test exercises exactly
-# the Docker start-up a Runner uses.
+# the Docker start-up a Runner uses (without --cache).
 # $1 is the size in MiB of a loop-mounted ext4 file for /var/lib/docker, set on
 # the remote Backend (ADR-0003); 0 (local) skips it: local mounts an owned disk volume instead.
 docker_loop_mib="${1:-0}"
@@ -56,15 +56,21 @@ cache_git_restore() {
 }
 cache_mount() {
   local d
-  sudo mkdir -p "$cache_dir/docker" /var/lib/docker && cache_bind docker /var/lib/docker || return 1
+  sudo mkdir -p "$cache_dir/docker/containers" "$cache_dir/docker/volumes" /var/lib/docker &&
+    cache_bind docker /var/lib/docker || return 1
+  # A container's environment, logs and volumes can hold secrets, so they stay on
+  # the root disk, which goes with the Runner.
+  for d in containers volumes; do
+    sudo mkdir -p "/var/lib/gh-runners-msb/$d" &&
+      sudo mount --bind "/var/lib/gh-runners-msb/$d" "/var/lib/docker/$d" && cache_mounts+=("/var/lib/docker/$d") || return 1
+  done
   for d in "${cache_home[@]}"; do
     # The mount point is made as runner, so that its parents are not root's.
-    mkdir -p "/home/runner/$d" || return 1
-    if [ -n "$(ls -A "/home/runner/$d")" ]; then
-      echo "cache: ~/$d is not cached: the Runner image has files there"; continue
+    if ! mkdir -p "/home/runner/$d" || [ -n "$(ls -A "/home/runner/$d")" ]; then
+      echo "cache: ~/$d is not cached: the Runner image has its own"; continue
     fi
-    sudo mkdir -p "$cache_dir/home/$d" &&
-      sudo chown runner: "$cache_dir/home/$d" && cache_bind "home/$d" "/home/runner/$d" || return 1
+    sudo mkdir -p "$cache_dir/home/$d" && sudo chown runner: "$cache_dir/home/$d" &&
+      cache_bind "home/$d" "/home/runner/$d" || return 1
   done
   cache_git_restore
   # Every job sees these two. setup-dotnet installs outside the home folder by
@@ -74,6 +80,9 @@ cache_mount() {
   # An image need not have apt.
   command -v apt-get >/dev/null || return 0
   for d in cache/apt/archives lib/apt/lists; do
+    if [ -n "$(sudo find "/var/$d" -type f ! -name lock -print -quit 2>/dev/null)" ]; then
+      echo "cache: /var/$d is not cached: the Runner image has its own"; continue
+    fi
     sudo mkdir -p "$cache_dir/$d/partial" "/var/$d" && cache_bind "$d" "/var/$d" || return 1
     # As apt makes it; the image's _apt user may have another ID than last time.
     sudo chown _apt:root "$cache_dir/$d/partial" && sudo chmod 700 "$cache_dir/$d/partial" || return 1

@@ -22,8 +22,8 @@ import (
 // (ADR-0005). Each Runner gets a private copy of one saved disk with Docker's
 // data, the download folders of package managers and the repository's history
 // (listed in guest/prelude.sh). After a Trusted job that added something, its
-// copy becomes the saved disk. Nothing here may stop the Pool: without a usable
-// Cache a Runner gets the normal owned docker disk.
+// copy becomes the saved disk. Without a usable Cache a Runner gets the normal
+// owned docker disk; nothing here stops the Pool but a sandbox it cannot remove.
 
 // CacheConfig turns the Cache on.
 type CacheConfig struct {
@@ -52,7 +52,7 @@ func (p *runner) openCache(ctx context.Context) {
 	if p.cfg.Cache == nil {
 		return
 	}
-	store, err := cachedisk.Open(ctx, p.cfg.Cache.Dir, int64(p.spec.DockerMiB), p.con.now, p.formatCache)
+	store, err := cachedisk.Open(ctx, p.cfg.Cache.Dir, int64(p.spec.DockerMiB), p.cfg.Image, p.con.now, p.formatCache)
 	if ctx.Err() != nil {
 		return
 	}
@@ -116,6 +116,42 @@ func (p *runner) leaseCache(l *runnerLog, name string) *cachedisk.Lease {
 	}
 	l.info("cache: %s for %s: %s", describeState(lease.Base), name, lease.Copy)
 	return lease
+}
+
+// cacheBlame tells a Slot when its Runners fail because of the Cache: with one
+// version of it twice, and not in between without it.
+type cacheBlame struct {
+	failed int64 // the version the last Runner with a copy failed with, or noCache
+}
+
+// after takes in how a Runner ended and reports whether the Cache is to blame.
+// tried is whether the Runner was to have a copy.
+func (b *cacheBlame) after(res attempt, tried bool) bool {
+	switch {
+	case res.err != nil && res.cache != noCache:
+		again := res.cache == b.failed
+		b.failed = res.cache
+		if again {
+			b.failed = noCache
+		}
+		return again
+	case res.err != nil || tried:
+		b.failed = noCache
+	}
+	return false
+}
+
+// dropCache starts the Cache over because Runners fail with this version of it
+// and not without it.
+func (p *runner) dropCache(who string, version int64) {
+	dropped, err := p.cache.Drop(version)
+	if err != nil {
+		p.con.warn(who, "cache: could not start over: %v", err)
+	}
+	if dropped {
+		p.con.warn(who, "cache: starting over: Runners failed with v%d and not without it", version)
+		p.cacheChanged()
+	}
 }
 
 // releaseCache deletes a Runner's copy; nil is fine. The sandbox must be gone.

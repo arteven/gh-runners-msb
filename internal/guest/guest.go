@@ -28,8 +28,8 @@ var (
 )
 
 // JobOver is the line the Runner script prints with a cache, once the job is
-// over and before it cleans up the cache disk.
-const JobOver = "cache: job over; cleaning up"
+// over and before it gets the cache disk ready to be saved.
+const JobOver = "cache: job over; preparing the disk"
 
 // Run starts dockerd and the JIT runner in sb and blocks until the script
 // exits. cacheDir is where the Cache disk (up --cache) is mounted in

@@ -9,8 +9,8 @@ import (
 	"github.com/arteven/gh-runners-msb/internal/github"
 )
 
-// activeRunner is a Runner whose guest script is running, as the Drain sweep
-// sees it.
+// activeRunner is a Runner whose guest script is running, as the sweeps that
+// remove idle Runners see it: a Drain, and a changed Cache.
 type activeRunner struct {
 	id      int64
 	cancel  context.CancelFunc // ends the guest script
@@ -59,8 +59,8 @@ func (p *runner) track(n int, id, cache int64, cancel context.CancelFunc) error 
 	return nil
 }
 
-// finishing records that the job of Slot n's Runner is over (up --cache).
-func (p *runner) finishing(n int) {
+// markFinishing records that the job of Slot n's Runner is over (up --cache).
+func (p *runner) markFinishing(n int) {
 	p.reg.mu.Lock()
 	defer p.reg.mu.Unlock()
 	if a := p.reg.active[n]; a != nil {

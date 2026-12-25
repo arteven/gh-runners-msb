@@ -320,7 +320,7 @@ func TestRunWithADrainAlreadyRequestedStopsCleanly(t *testing.T) {
 // but it is still saving its cache.
 func TestSweepsLeaveARunnerThatSavesItsCacheAlone(t *testing.T) {
 	p, out, _, firstCancelled, secondCancelled := drainFixture(t, &githubtest.Fake{})
-	p.finishing(1)
+	p.markFinishing(1)
 
 	if p.removeIdle(p.reg.active[1]) || *firstCancelled {
 		t.Error("removeIdle ended a Runner that saves its cache")

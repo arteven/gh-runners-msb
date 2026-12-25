@@ -63,12 +63,8 @@ To save flags, use a gh alias; extra arguments are appended:
 			if strings.TrimSpace(label) == "" {
 				return errors.New("--label must not be empty")
 			}
-			// The cache is on --docker-disk, so that needs more room. Given values win.
-			if cache && !cmd.Flags().Changed("disk") {
-				disk = cacheDisk
-			}
-			if cache && !cmd.Flags().Changed("docker-disk") {
-				dockerDisk = cacheDockerDisk
+			if cache {
+				disk, dockerDisk = cacheSizes(disk, dockerDisk, cmd.Flags().Changed("disk"), cmd.Flags().Changed("docker-disk"))
 			}
 			sizes, err := parseSizes(cpus, memory, disk, dockerDisk)
 			if err != nil {
@@ -103,11 +99,32 @@ To save flags, use a gh alias; extra arguments are appended:
 	return cmd
 }
 
-// Default --disk and --docker-disk with --cache.
+// Default --disk and --docker-disk with --cache, and the difference that is kept
+// between them when only one is given.
 const (
-	cacheDisk       = "14G"
-	cacheDockerDisk = "10G"
+	cacheDisk         = "14G"
+	cacheDockerDisk   = "10G"
+	cacheWorkspaceMiB = 4 << 10
 )
+
+// cacheSizes is --disk and --docker-disk with --cache, which needs more room on
+// the docker disk. A given value stays, and the other one follows it.
+func cacheSizes(disk, dockerDisk string, diskGiven, dockerGiven bool) (string, string) {
+	switch {
+	case !diskGiven && !dockerGiven:
+		return cacheDisk, cacheDockerDisk
+	case !diskGiven:
+		if mib, err := size.ParseMiB(dockerDisk); err == nil && mib <= math.MaxUint32-cacheWorkspaceMiB {
+			disk = fmt.Sprintf("%dM", mib+cacheWorkspaceMiB)
+		}
+	case !dockerGiven:
+		// Never less than without --cache.
+		if mib, err := size.ParseMiB(disk); err == nil && mib > cacheWorkspaceMiB+spec.Defaults.DockerMiB {
+			dockerDisk = fmt.Sprintf("%dM", mib-cacheWorkspaceMiB)
+		}
+	}
+	return disk, dockerDisk
+}
 
 // parseCache turns the cache flags into a CacheConfig without its
 // Dir, which needs the Pool ID. It is nil when the cache is off.

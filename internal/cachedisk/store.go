@@ -42,6 +42,9 @@ type State struct {
 	Empty   bool  `json:"empty"` // the current image is blank.img
 	Used    int64 `json:"used_bytes"`
 	SizeMiB int64 `json:"size_mib"`
+	// Image is the Runner image whose jobs filled this cache. Another one may
+	// have other user IDs, or be a system that these toolchains do not run on.
+	Image string `json:"image"`
 	// Saved is zero until the first save after a reset.
 	Saved time.Time `json:"saved_at"`
 	// Created is when this cache started from empty.
@@ -60,10 +63,10 @@ type Store struct {
 }
 
 // Open prepares the cache in dir. A cache that is damaged, or was made for a
-// different size, is dropped. format must put an empty ext4 filesystem on the
+// different size or Runner image, is dropped. format must put an empty ext4 filesystem on the
 // file it is given; it is called only when there is no usable blank image, and
 // that file is the only thing in its directory.
-func Open(ctx context.Context, dir string, sizeMiB int64, now func() time.Time, format func(ctx context.Context, path string) error) (*Store, error) {
+func Open(ctx context.Context, dir string, sizeMiB int64, image string, now func() time.Time, format func(ctx context.Context, path string) error) (*Store, error) {
 	s := &Store{dir: dir, now: now}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -89,13 +92,13 @@ func Open(ctx context.Context, dir string, sizeMiB int64, now func() time.Time, 
 			return nil, fmt.Errorf("create an empty cache disk: %w", err)
 		}
 	}
-	if !s.state.Empty && s.state.SizeMiB == sizeMiB {
+	if !s.state.Empty && s.state.SizeMiB == sizeMiB && s.state.Image == image {
 		if _, err := inspect(s.image()); err == nil && !s.expired() {
 			s.sweep()
 			return s, nil
 		}
 	}
-	s.state.SizeMiB = sizeMiB
+	s.state.SizeMiB, s.state.Image = sizeMiB, image
 	return s, s.resetTo(blank)
 }
 
@@ -188,7 +191,7 @@ func (s *Store) sweep() {
 func (s *Store) resetTo(blank Usage) error {
 	return s.commit(State{
 		Version: s.state.Version + 1, Empty: true, Used: blank.Used,
-		SizeMiB: s.state.SizeMiB, Created: s.now(),
+		SizeMiB: s.state.SizeMiB, Image: s.state.Image, Created: s.now(),
 	})
 }
 
@@ -198,6 +201,18 @@ func (s *Store) reset() error {
 		return err
 	}
 	return s.resetTo(blank)
+}
+
+// Drop starts over from empty, unless version is no longer the current one or
+// is empty already. It reports whether it did.
+func (s *Store) Drop(version int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Version != version || s.state.Empty {
+		return false, nil
+	}
+	err := s.reset()
+	return err == nil, err
 }
 
 func (s *Store) expired() bool {
@@ -274,7 +289,10 @@ func (s *Store) Update(l *Lease, u Usage, decide func(State) Action) error {
 		if err := os.Rename(l.Path, s.versionImage(next.Version)); err != nil {
 			return err
 		}
-		return s.commit(next)
+		if err := s.commit(next); err != nil {
+			os.Remove(s.versionImage(next.Version)) // nothing names it
+			return err
+		}
 	}
 	return nil
 }

@@ -33,7 +33,7 @@ The kind of msb profile (`local` or `remote`) the Pool creates its Runners on, c
 _Avoid_: Context, provider, target
 
 **Writable budget**:
-The disk space one Runner may write, split into the Docker share and the workspace; on local the Runner image never counts against it. On remote the image has a fixed 2G allowance outside the budget, and any excess eats into it.
+The disk space one Runner may write, split into the Docker share and the workspace; with a Cache, the Docker share also holds everything cached. On local the Runner image never counts against it. On remote the image has a fixed 2G allowance outside the budget, and any excess eats into it.
 _Avoid_: Disk size, root disk
 
 **Cache**:
