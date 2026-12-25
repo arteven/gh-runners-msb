@@ -8,6 +8,7 @@ Terms such as Pool, Slot, Runner and Backend are defined in [GLOSSARY.md](GLOSSA
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [`up` flags](#up-flags)
+- [Cache (experimental)](#cache-experimental)
 - [Free plan](#free-plan)
 - [Runner images](#runner-images)
 - [Verifying images and binaries](#verifying-images-and-binaries)
@@ -98,12 +99,15 @@ The repository comes from `-R [HOST/]OWNER/REPO`, else `GH_REPO`, else the curre
 | `--slots` | `5` | number of Runners to keep ready |
 | `--cpus` | `2` | virtual CPUs per Runner (1–255) |
 | `--memory` | `4G` | memory per Runner |
-| `--disk` | `5G` | Writable budget per Runner, including Docker's share |
-| `--docker-disk` | `2G` | Docker's share of `--disk`; must be smaller than `--disk` |
+| `--disk` | `5G`, `14G` with `--cache` | Writable budget per Runner, including Docker's share |
+| `--docker-disk` | `2G`, `10G` with `--cache` | Docker's share of `--disk`; must be smaller than `--disk` |
 | `--label` | `msb-docker` | Runner label that jobs target in `runs-on` |
 | `--logs` | `<user cache dir>/gh-runners-msb/logs` | directory for Runner logs |
 | `--image` | `ghcr.io/arteven/gh-runners-msb:1` | Runner image; the default is refreshed at every start, see [Runner images](#runner-images) |
 | `--allow-public-repo` | off | allow a public repository |
+| `--cache` | off | experimental, local Backend and private repositories only; see [Cache](#cache-experimental) |
+| `--cache-min-growth` | `10M` | with `--cache`: save only after a job that added at least this much |
+| `--cache-save-gap` | `30m` | with `--cache`: least time between two saves |
 
 Sizes are an integer plus `M`, `G` or `T`, with an optional `B` or `iB`, case-insensitive and always binary: `4G` = `4GiB` = `4gb`.
 
@@ -124,6 +128,62 @@ If a Pool was killed or crashed, **Cleanup** removes the sandboxes and runner re
 One directory per Runner holds `host.log`, `dockerd.log` and `_diag/`. Directories are created 0700 and files 0600, and are pruned after 7 days. The default location is `~/.cache/gh-runners-msb/logs` on Linux and `~/Library/Caches/gh-runners-msb/logs` on macOS.
 
 Runners are named `msb-gh-<pool>-<slot>-<8 hex>`.
+
+## Cache (experimental)
+
+`up --cache` is experimental, for the local Backend only. It may change or go away.
+
+```
+gh runners-msb up --cache
+```
+
+The Pool keeps one saved disk with what earlier jobs downloaded. Every Runner starts with its own private copy, so any number of Slots can use it. The disk is `--docker-disk` big, and everything on it counts towards that, so `--cache` raises the defaults to `--docker-disk 10G` and `--disk 14G`. If you set only one of the two, the other follows it with 4G between them. It holds:
+
+| | Folders |
+|---|---|
+| Docker | images and build cache |
+| Repository | the history in this repository's checkout, so that `actions/checkout` fetches only what is new; not its config, hooks and tags |
+| npm, Yarn, pnpm, Corepack | `~/.npm`, `~/.cache/yarn`, `~/.yarn/berry/cache`, `~/.local/share/pnpm/store`, `~/.cache/node/corepack` |
+| Bun, Deno | `~/.bun/install/cache`, `~/.bun/bin`, `~/.cache/deno` |
+| NuGet | `~/.nuget/packages` |
+| Go | `~/go/pkg/mod`, `~/.cache/go-build` |
+| Python | `~/.cache/pip`, `~/.cache/pypoetry`, `~/.cache/pre-commit`, `~/.cache/uv`, `~/.local/share/uv/python` |
+| Rust | `~/.rustup`, `~/.cargo/bin` (only rustup), `~/.cargo/registry`, `~/.cargo/git` |
+| Maven, Gradle | `~/.m2/repository`, `~/.m2/wrapper`, `~/.gradle/caches`, `~/.gradle/wrapper` |
+| Composer | `~/.cache/composer` |
+| Test browsers | `~/.cache/ms-playwright`, `~/.cache/puppeteer`, `~/.cache/Cypress`, `~/.cache/electron` |
+| apt | package lists and downloaded packages |
+| Toolchains | the runner's tool folder, where `actions/setup-node`, `actions/setup-go` and similar keep theirs, and `actions/setup-dotnet` through `DOTNET_INSTALL_DIR` |
+
+Anything else is downloaded again by every job. `node_modules` is not cached, and neither are submodules, other repositories and partial clones. The runner also downloads the code of the actions a job uses every time, about 0.5 to 2.4 MiB for each. A folder that already has files in the Runner image is used as it is and not cached. Docker's images are not cached if your image's own `daemon.json` chooses another storage driver than `overlay2`.
+
+With `--cache`, Docker uses its classic image store, which cannot hold images for several platforms at once. `~/.cargo/bin` is on every job's `PATH`, and a job starts with a `.git` folder in its otherwise empty workspace. The cached folders are mount points: a job can empty them but not delete them, so `go clean -modcache` and `rm -rf ~/.npm` fail with "resource busy".
+
+This was tested on Linux microVMs with the real `actions/checkout` and `setup-*` actions, but not yet with a runner registered with GitHub, and not on macOS.
+
+`--cache` is refused on public repositories, even with `--allow-public-repo`.
+
+A Runner's copy becomes the saved disk only when all of this holds:
+
+- GitHub reports that its job succeeded, on the default branch of this repository, for a `push`, `schedule` or `workflow_dispatch` event.
+- The job added at least `--cache-min-growth`.
+- The saved disk has not changed since that Runner started, so no job erases what another one added. The cache therefore fills up over a few runs.
+- The last save was at least `--cache-save-gap` ago.
+
+After a save, idle Runners are replaced so that they get the new copy. Containers, volumes and networks are removed before a save, and processes that a job left behind and that still use the cache are stopped. What deleted files contained is erased from the disk; if that fails, nothing is saved. In rare cases traces remain: names of deleted files, and old data in space that a kept file reserved but never wrote. The cache starts over after 7 days, when `--docker-disk` or `--image` changes, or when a save would leave the disk over 80% full. If a Runner's copy cannot be made, it goes without. If a Runner fails with the cache, the next one in that Slot goes without; if that works and the cache fails again, the cache starts over.
+
+What to watch in the output:
+
+| Line | Tells you |
+|---|---|
+| `cache: v2 (…) for msb-gh-…: sparse copy of 3072 MiB in 4.1s` | how long each Runner's copy takes; `reflink` is a near-instant copy (APFS, Btrfs, XFS with reflinks) |
+| `cache: saved v3 in …` | a save, with the job, event and growth behind it |
+| `cache: not saved: …` | why not |
+| `cache: replacing the idle runner …` | an idle Runner restarted for the new copy |
+
+In workflows: turn off the caching of the `setup-*` actions (drop `cache: npm` from `actions/setup-node`, set `cache: false` on `actions/setup-go`), which would still download a cache from GitHub, and give `docker/setup-buildx-action` `driver: docker`, because its default builder keeps its own data in a volume that is not saved. The package managers' folders do not reach steps of jobs with `container:`.
+
+The files are in `~/.cache/gh-runners-msb/cache/<pool>` on Linux and `~/Library/Caches/gh-runners-msb/cache/<pool>` on macOS. Delete that directory while the Pool is stopped to start over; `cleanup` leaves it alone. Read [Security](#security) before using this.
 
 ## Free plan
 
@@ -210,11 +270,13 @@ Maintainers: see [docs/releasing.md](docs/releasing.md).
 
 ## Security
 
-**What the microVM protects.** Each job runs in its own microVM, which takes one job and is then destroyed (24 hours at most). No job sees another job's state. Your `gh` token never enters a microVM. The single-use JIT config enters only through stdin, and the Pool injects no environment variables or secrets.
+**What the microVM protects.** Each job runs in its own microVM, which takes one job and is then destroyed (24 hours at most). No job sees another job's state, unless you turn on `--cache` (below). Your `gh` token never enters a microVM. The single-use JIT config enters only through stdin, and the Pool injects no secrets. The environment variables it sets for jobs are `DOCKER_HOST` and, with `--cache`, `DOTNET_INSTALL_DIR` and a longer `PATH`.
 
 **What the network policy protects.** A Runner can reach the public internet only. Loopback, private ranges (including other Runners and your LAN), link-local addresses, the cloud metadata endpoint, the host and multicast are blocked on both Backends. DNS goes only to the gateway resolver. The Self-test proves this by failing to reach `169.254.169.254`. **Not protected:** public egress is open, so a job can send out whatever it can read.
 
 **Jobs run as root inside their microVM.** The `runner` user has passwordless sudo and `dockerd` runs as root. Anything a job is given (workflow secrets, `GITHUB_TOKEN`) is readable by every step, as on any self-hosted runner. The microVM is the boundary, not the user.
+
+**`--cache` passes data from default-branch jobs to every later job.** Successful `push`, `schedule` and `workflow_dispatch` jobs on the default branch can change what later jobs start with: Docker images, build cache, packages, toolchains and git objects. Every later job, pull request jobs included, can read all of it, so a private image or package from the default branch, or a secret baked into an image layer or passed as a build argument, is readable by pull request jobs. Run release and deploy jobs on a separate Pool, with its own `--label` and without `--cache`. Other jobs only change their own copy, which is thrown away. Whether a job may save is decided on the host from GitHub's API, not from what the microVM says. It cannot see what code a job ran, so do not check out and run a pull request's code in a `workflow_dispatch`, `push` or `schedule` job on the default branch. Do not combine `--cache` with fork pull requests you do not trust if the cache may hold anything private.
 
 **On the remote Backend, your code, workflow secrets and job logs pass through and run on the msb cloud.** Trust it as you would a hosted CI provider.
 

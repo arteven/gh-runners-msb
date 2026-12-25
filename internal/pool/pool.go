@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 
+	"github.com/arteven/gh-runners-msb/internal/cachedisk"
 	"github.com/arteven/gh-runners-msb/internal/github"
 	"github.com/arteven/gh-runners-msb/internal/guest"
 	"github.com/arteven/gh-runners-msb/internal/identity"
@@ -56,9 +58,14 @@ type Config struct {
 	// and Run waits for busy ones. A nil channel never drains. Cancelling Run's
 	// context instead is the kill: running jobs are cancelled too.
 	Drain <-chan struct{}
+	// Cache turns on the Cache (see cache.go). Nil: off. Local
+	// Backend only.
+	Cache *CacheConfig
 
 	// Tests only.
 	now            func() time.Time
+	jobPollEvery   time.Duration // default jobPollEvery and jobPollFor
+	jobPollFor     time.Duration
 	createWait     time.Duration // default defaultCreateWait
 	destroyTimeout time.Duration // default defaultDestroyTimeout
 }
@@ -96,6 +103,9 @@ func Run(parent context.Context, cfg Config) error {
 	}
 	if cfg.LogDir == "" {
 		return errors.New("pool needs a log directory")
+	}
+	if cfg.Cache != nil && cfg.Backend.Kind == msbprofile.Remote {
+		return errors.New("the cache works on the local Backend only")
 	}
 	if cfg.Image == "" {
 		cfg.Image = spec.DefaultImage
@@ -170,6 +180,11 @@ func Run(parent context.Context, cfg Config) error {
 			return err
 		}
 	}
+	// After the Self-test: it needs the image, and a VM of a crashed Pool that
+	// might still use an old copy is gone.
+	if ctx.Err() == nil {
+		p.openCache(ctx)
+	}
 	// A Drain before the Pool started, or a Ctrl-C during startup, is a clean
 	// stop with no banner; a failed removal in the Self-test is not.
 	if ctx.Err() != nil {
@@ -232,8 +247,9 @@ type runner struct {
 	// stopDrain ends the context that keeps Slots filling.
 	stopDrain context.CancelFunc
 	logs      *runlog.Root
+	cache     *cachedisk.Store // nil without a usable cache
 
-	// reg is the Runners a Drain sweeps.
+	// reg is the running Runners, which a Drain or a save of the Cache sweeps.
 	reg registry
 
 	// bg tracks abandoned creates and their destroys, so a stop can wait for them.
@@ -333,9 +349,17 @@ func (p *runner) fatalErr() error {
 func (p *runner) slot(kill, ctx context.Context, n int) {
 	who := fmt.Sprintf("slot %d", n)
 	var b backoff
+	useCache := true
+	blame := cacheBlame{failed: noCache}
 	for ctx.Err() == nil {
 		start := time.Now()
-		res := p.iterate(kill, ctx, n, who)
+		res := p.iterate(kill, ctx, n, who, useCache)
+		// A failed Runner that had a cache copy may have failed because of it:
+		// the next one goes without, and the one after tries the cache again.
+		if blame.after(res, useCache) {
+			p.dropCache(who, res.cache)
+		}
+		useCache = res.err == nil || res.cache == noCache
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -358,6 +382,9 @@ type attempt struct {
 	err  error
 	dir  string   // the Runner's log directory; empty if none was made
 	tail []string // the last lines of its host.log
+	// cache is, for a failure, the version of the Runner's copy of the Cache, or
+	// noCache.
+	cache int64
 }
 
 // reportFailure prints one line for a failed Runner, with the reason and its
@@ -379,19 +406,21 @@ func (p *runner) reportFailure(who string, res attempt, delay time.Duration, fir
 // iterate is one Runner's life: create, register, run, copy out diagnostics,
 // destroy, deregister. ctx ends on a Drain and abandons the create and skips
 // the JIT; kill ends the running job.
-func (p *runner) iterate(kill, ctx context.Context, n int, who string) attempt {
+// useCache is whether to try the Cache, when the Pool has one.
+func (p *runner) iterate(kill, ctx context.Context, n int, who string, useCache bool) attempt {
 	name := p.cfg.Identity.RunnerName(n)
 
 	// Opened before Create, so a create error is recorded too. If it cannot be
 	// made nothing has been created yet, and the Slot retries.
 	rd, err := p.logs.Runner(name)
 	if err != nil {
-		return attempt{err: fmt.Errorf("log directory for %s: %w", name, err)}
+		return attempt{err: fmt.Errorf("log directory for %s: %w", name, err), cache: noCache}
 	}
-	// rd is closed here unless an abandoned create took it over (see create).
-	closeRd := true
+	// rd is closed, and the cache copy deleted, here unless an abandoned create
+	// took them over (see create).
+	owned := true
 	defer func() {
-		if closeRd {
+		if owned {
 			rd.Close()
 		}
 	}()
@@ -399,11 +428,26 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string) attempt {
 	// also covers create, JIT and abandon failures, not only script output.
 	logs := &tail{n: tailLines}
 	l := &runnerLog{con: p.con, who: who, host: io.MultiWriter(rd.Host, logs)}
-	fail := func(err error) attempt { return attempt{err: err, dir: rd.Dir, tail: logs.Lines()} }
+	var lease *cachedisk.Lease
+	if useCache {
+		lease = p.leaseCache(l, name)
+	}
+	defer func() {
+		if owned {
+			releaseCache(l, lease)
+		}
+	}()
+	fail := func(err error) attempt {
+		version := int64(noCache)
+		if lease != nil {
+			version = lease.Base.Version
+		}
+		return attempt{err: err, dir: rd.Dir, tail: logs.Lines(), cache: version}
+	}
 
-	sb, abandoned, err := p.create(ctx, l, rd, name)
+	sb, abandoned, err := p.create(ctx, l, rd, lease, name)
 	if abandoned {
-		closeRd = false
+		owned = false
 		if ctx.Err() != nil {
 			return attempt{}
 		}
@@ -427,8 +471,15 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string) attempt {
 	// idle. It stays valid after guest.Run so the checks below can read it.
 	runCtx, cancelRun := context.WithCancel(kill)
 	defer cancelRun()
-	deleted := false // the Drain sweep already deregistered this Runner
-	ran := false     // the guest script was started
+	deleted := false  // a sweep already deregistered this Runner
+	oldCache := false // the cache changed before this Runner started
+	ran := false      // the guest script was started
+	var diskReady atomic.Bool
+	var began time.Time
+	cacheDir, cacheVersion := "", int64(noCache)
+	if lease != nil {
+		cacheDir, cacheVersion = spec.CacheMount, lease.Base.Version
+	}
 	if ctx.Err() == nil {
 		var jit github.JITConfig
 		// On kill, not ctx: a JIT aborted mid-flight would lose the runner ID
@@ -438,11 +489,15 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string) attempt {
 			runnerID = jit.RunnerID
 			// A Drain that began meanwhile skips the run: the Runner never
 			// started, so the normal cleanup below removes it.
-			if p.track(n, runnerID, cancelRun) {
+			err := p.track(n, runnerID, cacheVersion, cancelRun)
+			oldCache = errors.Is(err, errOldCache)
+			if err == nil {
 				ran = true
 				l.info("runner %s started", name)
-				began := time.Now()
-				code, runErr = guest.Run(runCtx, sb, jit.Encoded, p.dockerLoopMiB(), l.host)
+				began = time.Now()
+				out := &lineWatch{line: guest.JobOver, seen: func() { p.markFinishing(n) },
+					w: &lineWatch{line: guest.DiskReady, seen: func() { diskReady.Store(true) }, w: l.host}}
+				code, runErr = guest.Run(runCtx, sb, jit.Encoded, p.dockerLoopMiB(), cacheDir, p.cfg.Repo, out)
 				deleted = p.untrack(n)
 				// Ask before destroy, which erases the evidence. Only for an
 				// abnormal end of the guest script, not for JIT or create errors.
@@ -460,12 +515,26 @@ func (p *runner) iterate(kill, ctx context.Context, n int, who string) attempt {
 	// while the VM exists, destroy it, then deregister. All use non-cancelled
 	// contexts so Ctrl-C leaks nothing.
 	p.copyDiagnostics(l, rd, sb)
-	p.destroy(l, sb)
+	destroyed := p.destroy(l, sb)
 	if !deleted {
 		p.deregister(l, runnerID)
 	}
+	if lease != nil && ran && !deleted {
+		switch {
+		case !destroyed || runErr != nil || code != 0 || runCtx.Err() != nil:
+			l.info("cache: not saved: the runner did not end cleanly (base v%d)", cacheVersion)
+		case !diskReady.Load():
+			l.info("cache: not saved: the disk could not be prepared; see the runner's log (base v%d)", cacheVersion)
+		default:
+			p.updateCache(kill, l, lease, name, runnerID, began)
+		}
+	}
 
 	switch {
+	case deleted, oldCache:
+		// Idle: removed by a Drain, or to be replaced by one with the current
+		// cache. Not a failure, so there is no backoff.
+		return attempt{}
 	case runErr != nil:
 		return fail(withReason(runErr, stopped))
 	case runCtx.Err() != nil, !ran && ctx.Err() != nil:
@@ -608,12 +677,14 @@ func (p *runner) selfTest(ctx context.Context, s spec.Spec) error {
 // destroy removes sb within destroyTimeout. A failed removal (anything but
 // not-found, a timeout included) stops the Pool: a sandbox that cannot be
 // removed would pile up replacement VMs. One rule here covers the Slot, the
-// Self-test and abandoned creates.
-func (p *runner) destroy(l *runnerLog, sb *microsandbox.Sandbox) {
+// Self-test and abandoned creates. It reports whether sb is gone.
+func (p *runner) destroy(l *runnerLog, sb *microsandbox.Sandbox) bool {
 	if err := p.destroyOne(sb); err != nil {
 		l.warn("destroy %s: %v", sb.Name(), err)
 		p.fatal(fmt.Errorf("could not remove sandbox %s: %w", sb.Name(), err))
+		return false
 	}
+	return true
 }
 
 // destroyOne destroys and closes sb on a non-cancellable, bounded context, so a

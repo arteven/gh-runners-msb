@@ -27,13 +27,27 @@ var (
 	selfTestScript = prelude + selfTestTail
 )
 
+// JobOver is the line the Runner script prints with a cache, once the job is
+// over and before it gets the cache disk ready to be saved.
+const JobOver = "cache: job over; preparing the disk"
+
+// DiskReady is its last line with a cache, printed only if the disk may be saved.
+const DiskReady = "cache: disk ready"
+
 // Run starts dockerd and the JIT runner in sb and blocks until the script
-// exits. dockerLoopMiB > 0 makes the script loop-mount an ext4 file of that
+// exits. cacheDir is where the Cache disk (up --cache) is mounted in
+// sb, or empty: Docker's data and package managers' downloads then live there,
+// with the .git folder of repo (OWNER/REPO), and the disk is unmounted once the
+// job is over. dockerLoopMiB > 0 makes the script loop-mount an ext4 file of that
 // size at /var/lib/docker first (remote Backend); 0 skips it. The JIT config is delivered through stdin only. Stdout and stderr of
 // the script go to out. It returns the script's exit code; err is set when the
 // exec itself failed or ctx ended.
-func Run(ctx context.Context, sb *microsandbox.Sandbox, jitConfig string, dockerLoopMiB uint32, out io.Writer) (int, error) {
-	h, err := sb.ExecStream(ctx, "bash", scriptArgs(runnerScript, dockerLoopMiB),
+func Run(ctx context.Context, sb *microsandbox.Sandbox, jitConfig string, dockerLoopMiB uint32, cacheDir, repo string, out io.Writer) (int, error) {
+	args := scriptArgs(runnerScript, dockerLoopMiB)
+	if cacheDir != "" {
+		args = append(args, cacheDir, repo)
+	}
+	h, err := sb.ExecStream(ctx, "bash", args,
 		microsandbox.WithExecUser("runner"),
 		microsandbox.WithExecCwd("/home/runner"),
 		microsandbox.WithExecStdinPipe(),
@@ -73,6 +87,25 @@ func SelfTest(ctx context.Context, sb *microsandbox.Sandbox, dockerLoopMiB uint3
 	}
 	defer h.Close()
 	return drain(ctx, h, out, out)
+}
+
+// FormatCache puts an empty ext4 filesystem on the image file at path in sb.
+// It is for up --cache, and it runs in a sandbox because a macOS host has no
+// mkfs.ext4, while the Image contract guarantees it here.
+func FormatCache(ctx context.Context, sb *microsandbox.Sandbox, path string, out io.Writer) error {
+	h, err := sb.ExecStream(ctx, "sudo", []string{"-n", "mkfs.ext4", "-q", "-F", "-m", "0", path},
+		microsandbox.WithExecUser("runner"),
+		microsandbox.WithExecCwd("/home/runner"),
+	)
+	if err != nil {
+		return fmt.Errorf("start mkfs.ext4: %w", err)
+	}
+	defer h.Close()
+	code, err := drain(ctx, h, out, out)
+	if err == nil && code != 0 {
+		err = fmt.Errorf("mkfs.ext4 exited with status %d", code)
+	}
+	return err
 }
 
 // scriptArgs is the bash argv for a script. The loop size is a positional

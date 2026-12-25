@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/spf13/cobra"
@@ -37,6 +38,10 @@ func newUpCmd() *cobra.Command {
 
 		cpus                     int
 		memory, disk, dockerDisk string
+
+		cache       bool
+		cacheGrowth string
+		cacheGap    time.Duration
 	)
 	cmd := &cobra.Command{
 		Use:   "up",
@@ -58,11 +63,23 @@ To save flags, use a gh alias; extra arguments are appended:
 			if strings.TrimSpace(label) == "" {
 				return errors.New("--label must not be empty")
 			}
+			if cache {
+				disk, dockerDisk = cacheSizes(disk, dockerDisk, cmd.Flags().Changed("disk"), cmd.Flags().Changed("docker-disk"))
+			}
 			sizes, err := parseSizes(cpus, memory, disk, dockerDisk)
 			if err != nil {
 				return err
 			}
-			return runUp(cmd, upOptions{repo: repoFlag, slots: slots, label: label, sizes: sizes, allowPublic: allowPublic, logs: logs, image: image})
+			for _, name := range []string{"cache-min-growth", "cache-save-gap"} {
+				if cmd.Flags().Changed(name) && !cache {
+					return fmt.Errorf("--%s needs --cache", name)
+				}
+			}
+			cacheCfg, err := parseCache(cache, cacheGrowth, cacheGap)
+			if err != nil {
+				return err
+			}
+			return runUp(cmd, upOptions{repo: repoFlag, slots: slots, label: label, sizes: sizes, allowPublic: allowPublic, logs: logs, image: image, cache: cacheCfg})
 		},
 	}
 	f := cmd.Flags()
@@ -74,9 +91,71 @@ To save flags, use a gh alias; extra arguments are appended:
 	f.BoolVar(&allowPublic, "allow-public-repo", false, "allow a public repository (fork PRs could run code on your machine)")
 	f.IntVar(&cpus, "cpus", int(spec.Defaults.CPUs), "virtual CPUs per runner")
 	f.StringVar(&memory, "memory", "4G", "memory per runner (e.g. 4G, 512MiB)")
-	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share")
-	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk")
+	f.StringVar(&disk, "disk", "5G", "writable disk budget per runner, including Docker's share; "+cacheDisk+" with --cache")
+	f.StringVar(&dockerDisk, "docker-disk", "2G", "Docker's share of --disk; must be smaller than --disk; "+cacheDockerDisk+" with --cache")
+	f.BoolVar(&cache, "cache", false, "EXPERIMENTAL, local Backend only: start runners with the Docker data, packages, toolchains and git history that earlier default-branch jobs downloaded (stored on --docker-disk); refused on public repositories")
+	f.StringVar(&cacheGrowth, "cache-min-growth", "10M", "with --cache: save only after a job that added at least this much")
+	f.DurationVar(&cacheGap, "cache-save-gap", 30*time.Minute, "with --cache: least time between two saves")
 	return cmd
+}
+
+// Default --disk and --docker-disk with --cache, and the difference that is kept
+// between them when only one is given.
+const (
+	cacheDisk         = "14G"
+	cacheDockerDisk   = "10G"
+	cacheWorkspaceMiB = 4 << 10
+)
+
+// cacheSizes is --disk and --docker-disk with --cache, which needs more room on
+// the docker disk. A given value stays, and the other one follows it.
+func cacheSizes(disk, dockerDisk string, diskGiven, dockerGiven bool) (string, string) {
+	switch {
+	case !diskGiven && !dockerGiven:
+		return cacheDisk, cacheDockerDisk
+	case !diskGiven:
+		if mib, err := size.ParseMiB(dockerDisk); err == nil && mib <= math.MaxUint32-cacheWorkspaceMiB {
+			disk = fmt.Sprintf("%dM", mib+cacheWorkspaceMiB)
+		}
+	case !dockerGiven:
+		// Never less than without --cache.
+		if mib, err := size.ParseMiB(disk); err == nil && mib > cacheWorkspaceMiB+spec.Defaults.DockerMiB {
+			dockerDisk = fmt.Sprintf("%dM", mib-cacheWorkspaceMiB)
+		}
+	}
+	return disk, dockerDisk
+}
+
+// parseCache turns the cache flags into a CacheConfig without its
+// Dir, which needs the Pool ID. It is nil when the cache is off.
+func parseCache(on bool, growth string, gap time.Duration) (*pool.CacheConfig, error) {
+	if !on {
+		return nil, nil
+	}
+	mib, err := size.ParseMiB(growth)
+	if err != nil {
+		return nil, fmt.Errorf("--cache-min-growth: %w", err)
+	}
+	if gap < 0 {
+		return nil, fmt.Errorf("--cache-save-gap must not be negative, got %s", gap)
+	}
+	return &pool.CacheConfig{MinGrowth: int64(mib) << 20, SaveGap: gap}, nil
+}
+
+// placeCache sets where the cache lives, or refuses it on a remote Backend.
+func placeCache(c *pool.CacheConfig, b msbprofile.Backend, poolID string) error {
+	if c == nil {
+		return nil
+	}
+	if b.Kind == msbprofile.Remote {
+		return fmt.Errorf("--cache works on the local Backend only, and the active Backend is %s", b)
+	}
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return fmt.Errorf("--cache: locating cache dir: %w", err)
+	}
+	c.Dir = filepath.Join(base, "gh-runners-msb", "cache", poolID)
+	return nil
 }
 
 // imageConfig maps the --image flag onto pool.Config's Image and RefreshImage.
@@ -117,6 +196,19 @@ func parseSizes(cpus int, memory, disk, dockerDisk string) (spec.Sizes, error) {
 	return spec.Sizes{CPUs: uint8(cpus), MemoryMiB: mem, DiskMiB: dsk, DockerMiB: dkr}, nil
 }
 
+// publicRuleFor is what `up` with these options does about a public repository.
+// --cache comes first: --allow-public-repo accepts that a fork's code runs, not
+// that it can read what earlier jobs left.
+func publicRuleFor(o upOptions) publicRule {
+	switch {
+	case o.cache != nil:
+		return publicNoCache
+	case o.allowPublic:
+		return publicAllow
+	}
+	return publicRefuse
+}
+
 type upOptions struct {
 	repo  string
 	slots int
@@ -124,6 +216,7 @@ type upOptions struct {
 	sizes spec.Sizes
 	logs  string // empty: runlog.DefaultDir
 	image string // --image; empty: the default image, refreshed
+	cache *pool.CacheConfig
 
 	allowPublic bool
 }
@@ -134,6 +227,9 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		return err
 	}
 	defer lock.Release()
+	if err := placeCache(o.cache, t.backend, t.id.ID); err != nil {
+		return err
+	}
 	logDir, err := resolveLogDir(o.logs)
 	if err != nil {
 		return err
@@ -172,11 +268,7 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 	}
 
 	gh := github.New(t.repo)
-	rule := publicRefuse
-	if o.allowPublic {
-		rule = publicAllow
-	}
-	if err := checkGitHub(ctx, gh, displayRepo(t.repo), rule); err != nil {
+	if err := checkGitHub(ctx, gh, displayRepo(t.repo), publicRuleFor(o)); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -202,6 +294,7 @@ func runUp(cmd *cobra.Command, o upOptions) error {
 		Out:          cmd.OutOrStdout(),
 		Err:          errOut,
 		Drain:        ctx.Done(),
+		Cache:        o.cache,
 	}))
 }
 

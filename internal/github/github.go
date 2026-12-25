@@ -52,6 +52,9 @@ type Port interface {
 	// RepoInfo reports whether the token's user is an admin and whether the
 	// repository is public. Missing fields fail closed: not admin, public.
 	RepoInfo(ctx context.Context) (RepoInfo, error)
+	// RunnerJob returns the job that ran on the Runner with this name and ID,
+	// started after since. ErrJobNotFound means GitHub lists none.
+	RunnerJob(ctx context.Context, name string, id int64, since time.Time) (Job, error)
 }
 
 const (

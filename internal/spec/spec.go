@@ -34,11 +34,18 @@ type Spec struct {
 	DockerMiB  uint32
 	// DockerLoop means Docker's share is a loop-mounted ext4 file on the root,
 	// made by the guest start-up script, rather than an owned disk volume.
-	DockerLoop  bool
+	DockerLoop bool
+	// CacheImage is the host path of this Runner's private copy of the
+	// Cache disk (up --cache, local only). It is mounted at CacheMount
+	// instead of the owned docker volume. Empty: no cache.
+	CacheImage  string
 	Labels      map[string]string
 	MaxDuration time.Duration
 	Ephemeral   bool
 }
+
+// CacheMount is where the Cache disk is mounted in a Runner.
+const CacheMount = "/mnt/gh-runners-msb-cache"
 
 // Local is the spec for a Runner on the local Backend: root is the disk minus
 // the docker disk, which is a separate owned ext4 volume at /var/lib/docker.
@@ -88,7 +95,12 @@ func (s Spec) Options() []microsandbox.SandboxOption {
 		microsandbox.WithMaxDuration(s.MaxDuration),
 		publicEgress(),
 	}
-	if !s.DockerLoop {
+	switch {
+	case s.CacheImage != "":
+		opts = append(opts, microsandbox.WithMounts(map[string]microsandbox.MountConfig{
+			CacheMount: microsandbox.Mount.Disk(s.CacheImage, microsandbox.DiskOptions{Format: "raw", Fstype: "ext4"}),
+		}))
+	case !s.DockerLoop:
 		opts = append(opts, microsandbox.WithMounts(map[string]microsandbox.MountConfig{
 			"/var/lib/docker": microsandbox.Mount.Owned(microsandbox.OwnedVolumeOptions{
 				Kind:    microsandbox.VolumeKindDisk,
